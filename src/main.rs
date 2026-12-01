@@ -12,11 +12,13 @@ mod config;
 mod host;
 mod i18n;
 mod icon;
+mod instance;
 mod model;
 mod monitors;
 mod motion;
 mod platform;
 mod profiles;
+mod splash;
 mod startup;
 mod theme;
 mod update_panel;
@@ -104,17 +106,27 @@ fn run() -> Result<(), String> {
             return Err("Self-capture requires --demo to isolate hardware and preferences.".into());
         }
         if let Ok(tab) = std::env::var("MMB_CAPTURE_TAB")
-            && !["popup", "settings", "schedule", "profiles"].contains(&tab.as_str())
+            && !["popup", "settings", "schedule", "profiles", "splash"].contains(&tab.as_str())
         {
             return Err(format!("Unsupported capture screen: {tab}"));
         }
     }
-    let Some(_instance) = platform::Instance::acquire(demo)? else {
-        if start_in_tray {
-            return Ok(());
-        }
-        return Err("Multi-Monitor Brightness is already running. Open it from the sun icon in the system tray.".into());
+    let open = if start_in_tray {
+        None
+    } else if open_settings {
+        Some(instance::Open::Settings)
+    } else {
+        Some(instance::Open::Brightness)
     };
+    let Some(instance) = instance::Instance::acquire(demo, open)
+        .map_err(|error| format!("Could not create application lock: {error}"))?
+    else {
+        if let Some(directory) = cleanup {
+            updater::cleanup_after_update(directory);
+        }
+        return Ok(());
+    };
+    let open_settings = open_settings && !start_in_tray;
     let preferences_size = platform::preferences_size(1.0);
     let viewport = egui::ViewportBuilder::default()
         .with_title(platform::PREFERENCES_TITLE)
@@ -128,6 +140,9 @@ fn run() -> Result<(), String> {
             height: 64,
         });
     host::run(viewport, move |cc| {
+        let activation = instance
+            .listen(cc.egui_ctx.clone())
+            .map_err(|error| format!("Could not listen for application activation: {error}"))?;
         let app = app::MultiMonitorBrightness::new(
             cc,
             demo,
@@ -139,7 +154,7 @@ fn run() -> Result<(), String> {
         if let Some(directory) = cleanup {
             updater::cleanup_after_update(directory);
         }
-        Ok(Box::new(app::Application::new(app)))
+        Ok(Box::new(app::Application::new(app, instance, activation)))
     })?;
     Ok(())
 }

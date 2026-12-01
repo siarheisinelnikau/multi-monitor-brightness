@@ -1,10 +1,8 @@
 use crate::model::Hotkeys;
 use std::{ptr, sync::mpsc, thread, time::Duration};
 use windows_sys::Win32::{
-    Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, FILETIME, GetLastError, HANDLE, SYSTEMTIME},
-    System::{
-        SystemInformation::GetLocalTime, Threading::CreateMutexW, Time::SystemTimeToFileTime,
-    },
+    Foundation::{FILETIME, SYSTEMTIME},
+    System::{SystemInformation::GetLocalTime, Time::SystemTimeToFileTime},
     UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
 };
 
@@ -44,41 +42,6 @@ pub fn message(text: &str) {
             wide("Multi-Monitor Brightness").as_ptr(),
             MB_OK | MB_ICONINFORMATION,
         );
-    }
-}
-
-pub struct Instance(HANDLE);
-
-impl Instance {
-    pub fn acquire(demo: bool) -> Result<Option<Self>, String> {
-        let name = wide(if demo {
-            "Local\\MultiMonitorBrightness.Demo"
-        } else {
-            "Local\\MultiMonitorBrightness.App"
-        });
-        // SAFETY: No security descriptor; the name is NUL-terminated.
-        let handle = unsafe { CreateMutexW(ptr::null(), 0, name.as_ptr()) };
-        if handle.is_null() {
-            return Err(format!(
-                "Could not create application lock: {}",
-                std::io::Error::last_os_error()
-            ));
-        }
-        if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
-            unsafe {
-                CloseHandle(handle);
-            }
-            return Ok(None);
-        }
-        Ok(Some(Self(handle)))
-    }
-}
-
-impl Drop for Instance {
-    fn drop(&mut self) {
-        unsafe {
-            CloseHandle(self.0);
-        }
     }
 }
 
@@ -594,6 +557,11 @@ impl Tray {
     #[cfg(feature = "tray-smoke-test")]
     pub fn dispatch_click_for_test(&self) {
         let rect = self._icon.rect().expect("tray icon rectangle");
+        self.dispatch_click_at_for_test(rect);
+    }
+
+    #[cfg(feature = "tray-smoke-test")]
+    pub fn dispatch_click_at_for_test(&self, rect: tray_icon::Rect) {
         (self.click_handler)(tray_icon::TrayIconEvent::Click {
             id: self._icon.id().clone(),
             position: rect.position,

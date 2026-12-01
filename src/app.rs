@@ -1,9 +1,10 @@
 use crate::{
-    config,
-    model::{self, Hotkey, Hotkeys, MonitorMemory, Settings},
+    config, instance,
+    model::{self, Hotkeys, MonitorMemory, Settings},
     monitors::{self, Command, MonitorInfo},
     platform::{self, Action, HotkeyEvent},
     profiles::{self, Availability, Outcome},
+    splash::{Splash, Window as SplashWindow},
     startup, updater,
 };
 use egui::{self, Color32, FontId, RichText, Stroke, Vec2};
@@ -20,9 +21,12 @@ mod tray_smoke;
 #[path = "profile_ui.rs"]
 mod profile_ui;
 
+#[path = "settings_ui.rs"]
+mod settings_ui;
+
 use crate::{
-    i18n::{self, Language, tr},
-    theme::{self, Theme, card, palette},
+    i18n::{self, tr},
+    theme::{self, card, palette},
 };
 
 struct Display {
@@ -64,6 +68,7 @@ pub struct MultiMonitorBrightness {
     popup_focus_pending: bool,
     popup_anchor: Option<platform::Anchor>,
     popup_details: bool,
+    splash: Splash,
     selected_profile: Option<u64>,
     profile_editor: Option<profiles::Profile>,
     profile_name: String,
@@ -106,7 +111,7 @@ impl MultiMonitorBrightness {
         }
         let mut notice = None;
         let mut save_blocked = false;
-        let config_path = if demo {
+        let config_path: Option<PathBuf> = if demo {
             None
         } else {
             match config::path(portable) {
@@ -117,6 +122,12 @@ impl MultiMonitorBrightness {
                     None
                 }
             }
+        };
+        #[cfg(feature = "tray-smoke-test")]
+        let config_path = if demo {
+            tray_smoke::preferences_path()
+        } else {
+            config_path
         };
         let settings = match config_path.as_ref().map(|p| config::load(p)) {
             Some(Ok(settings)) => settings,
@@ -133,12 +144,12 @@ impl MultiMonitorBrightness {
             if demo && std::env::var_os("MMB_CAPTURE_TO").is_some() {
                 if let Ok(code) = std::env::var("MMB_CAPTURE_LANGUAGE") {
                     settings.language =
-                        Language::from_code(&code).expect("supported capture language");
+                        i18n::Language::from_code(&code).expect("supported capture language");
                 }
                 if let Ok(value) = std::env::var("MMB_CAPTURE_THEME") {
                     settings.theme = match value.as_str() {
-                        "light" => Theme::Light,
-                        "dark" => Theme::Dark,
+                        "light" => theme::Theme::Light,
+                        "dark" => theme::Theme::Dark,
                         _ => panic!("unsupported capture theme"),
                     };
                 }
@@ -181,10 +192,6 @@ impl MultiMonitorBrightness {
                 None
             }
         };
-        if start_in_tray && tray.is_none() {
-            cc.egui_ctx
-                .send_viewport_cmd(egui::ViewportCommand::Visible(true));
-        }
         let (startup_status, startup_error) = if demo {
             (startup::Status::default(), None)
         } else {
@@ -195,8 +202,18 @@ impl MultiMonitorBrightness {
         };
         let scanning = monitors.is_some();
         let shortcuts_pending = hotkeys.is_some();
-        let preferences_open = open_settings || tray.is_none();
+        let preferences_open = !start_in_tray && (open_settings || tray.is_none());
         let popup_open = !start_in_tray && !open_settings && tray.is_some();
+        let first_window = if preferences_open {
+            SplashWindow::Settings
+        } else {
+            SplashWindow::Brightness
+        };
+        let splash = Splash::from_launch(start_in_tray, first_window, &settings);
+        if preferences_open {
+            cc.egui_ctx
+                .send_viewport_cmd(egui::ViewportCommand::Visible(true));
+        }
         let popup_anchor = tray.as_ref().and_then(|tray| tray.anchor());
         let updates = if demo {
             updater::Controller::disabled(
@@ -218,6 +235,7 @@ impl MultiMonitorBrightness {
                 egui::ViewportCommand::RequestPaintWhileHidden,
             );
         }
+        let unavailable_at_startup = start_in_tray && tray.is_none();
         let mut app = Self {
             hotkey_draft: settings.hotkeys.clone(),
             settings,
@@ -235,6 +253,7 @@ impl MultiMonitorBrightness {
             popup_focus_pending: popup_open && std::env::var_os("MMB_CAPTURE_TO").is_none(),
             popup_anchor,
             popup_details: false,
+            splash,
             selected_profile: None,
             profile_editor: None,
             profile_name: String::new(),
@@ -257,7 +276,7 @@ impl MultiMonitorBrightness {
             last_schedule: Instant::now() - Duration::from_secs(2),
             schedule_was_active: false,
             paused_cycle: None,
-            quitting: None,
+            quitting: unavailable_at_startup.then(Instant::now),
             #[cfg(feature = "tray-smoke-test")]
             smoke: tray_smoke::SmokeTest::new(cc, demo),
         };
@@ -306,7 +325,7 @@ impl MultiMonitorBrightness {
     }
 
     fn save(&mut self) {
-        if self.save_blocked || self.demo {
+        if self.save_blocked {
             self.dirty = None;
             return;
         }
@@ -318,6 +337,8 @@ impl MultiMonitorBrightness {
                     self.dirty = None;
                 }
             }
+        } else {
+            self.dirty = None;
         }
     }
 
@@ -459,7 +480,7 @@ impl MultiMonitorBrightness {
             ctx.request_repaint();
         }
         for action in actions {
-            self.action(action, ctx);
+            self.tray_action(action, ctx);
         }
     }
 
@@ -582,6 +603,7 @@ impl MultiMonitorBrightness {
 
     fn hide_popup(&mut self, ctx: &egui::Context) {
         self.popup_open = false;
+        self.splash.close(SplashWindow::Brightness);
         self.flush(true);
         ctx.send_viewport_cmd_to(popup_id(), egui::ViewportCommand::Visible(false));
         ctx.send_viewport_cmd_to(
@@ -590,15 +612,19 @@ impl MultiMonitorBrightness {
         );
     }
 
-    fn open_preferences(&mut self, tab: Tab, ctx: &egui::Context) {
-        let minimized = ctx.input(|input| {
+    fn preferences_minimized(ctx: &egui::Context) -> bool {
+        ctx.input(|input| {
             input
                 .raw
                 .viewports
                 .get(&egui::ViewportId::ROOT)
                 .is_some_and(|viewport| viewport.minimized == Some(true))
-        });
-        self.preferences_position_pending |= !self.preferences_open || minimized;
+        })
+    }
+
+    fn open_preferences(&mut self, tab: Tab, ctx: &egui::Context) {
+        self.preferences_position_pending |=
+            !self.preferences_open || Self::preferences_minimized(ctx);
         self.hide_popup(ctx);
         self.preferences_open = true;
         self.tab = tab;
@@ -614,6 +640,28 @@ impl MultiMonitorBrightness {
     fn check_updates(&mut self) {
         if !self.demo && self.quitting.is_none() {
             self.updates.check();
+        }
+    }
+
+    fn tray_action(&mut self, action: Action, ctx: &egui::Context) {
+        let window = match action {
+            Action::Show | Action::TogglePopup(_) if !self.popup_open => {
+                Some(SplashWindow::Brightness)
+            }
+            Action::Settings | Action::Schedule | Action::CheckUpdates
+                if !self.preferences_open || Self::preferences_minimized(ctx) =>
+            {
+                Some(SplashWindow::Settings)
+            }
+            _ => None,
+        };
+        self.action(action, ctx);
+        if let Some(window) = window {
+            self.splash.open(
+                window,
+                self.settings.splash_from_tray,
+                self.settings.reduced_motion,
+            );
         }
     }
 
@@ -1029,6 +1077,10 @@ impl MultiMonitorBrightness {
                     }
                 });
             });
+        if self.popup_open {
+            self.splash
+                .paint(&ctx, SplashWindow::Brightness, self.settings.theme);
+        }
         #[cfg(feature = "ui-capture")]
         if !matches!(
             std::env::var("MMB_CAPTURE_TAB").as_deref(),
@@ -1155,281 +1207,6 @@ impl MultiMonitorBrightness {
         }
     }
 
-    fn appearance_ui(&mut self, ui: &mut egui::Ui) {
-        let previous_language = self.settings.language;
-        let previous_theme = self.settings.theme;
-        let previous_motion = self.settings.reduced_motion;
-        card(ui, |ui| {
-            ui.label(RichText::new(tr(ui, "Appearance")).size(17.0).strong());
-            ui.add_space(10.0);
-            egui::Grid::new("appearance")
-                .spacing([24.0, 10.0])
-                .show(ui, |ui| {
-                    ui.label(tr(ui, "Language"));
-                    egui::ComboBox::from_id_salt("language")
-                        .selected_text(self.settings.language.name())
-                        .show_ui(ui, |ui| {
-                            for language in Language::ALL {
-                                ui.selectable_value(
-                                    &mut self.settings.language,
-                                    language,
-                                    language.name(),
-                                );
-                            }
-                        });
-                    ui.end_row();
-                    ui.label(tr(ui, "Theme"));
-                    ui.horizontal(|ui| {
-                        ui.selectable_value(
-                            &mut self.settings.theme,
-                            Theme::Light,
-                            tr(ui, "Light"),
-                        );
-                        ui.selectable_value(&mut self.settings.theme, Theme::Dark, tr(ui, "Dark"));
-                    });
-                    ui.end_row();
-                });
-            ui.add_space(8.0);
-            ui.checkbox(&mut self.settings.reduced_motion, tr(ui, "Reduce motion"))
-                .on_hover_text(tr(
-                    ui,
-                    "Use immediate transitions instead of slider and selection animations.",
-                ));
-            ui.add_space(8.0);
-            ui.label(
-                RichText::new(tr(ui, "Language and theme changes apply immediately."))
-                    .size(11.0)
-                    .color(palette(ui).muted),
-            );
-        });
-        if previous_language != self.settings.language {
-            self.settings.language.install(ui.ctx());
-            if let Some(tray) = &self.tray {
-                tray.set_language(self.settings.language);
-            }
-            ui.ctx().send_viewport_cmd_to(
-                egui::ViewportId::ROOT,
-                egui::ViewportCommand::Title(format!(
-                    "Multi-Monitor Brightness — {}",
-                    self.settings.language.text("Preferences")
-                )),
-            );
-            ui.ctx().request_repaint();
-        }
-        if previous_theme != self.settings.theme {
-            self.settings.theme.apply(ui.ctx());
-        }
-        if previous_motion != self.settings.reduced_motion {
-            theme::motion(ui.ctx(), self.settings.reduced_motion);
-        }
-        if previous_language != self.settings.language
-            || previous_theme != self.settings.theme
-            || previous_motion != self.settings.reduced_motion
-        {
-            self.dirty();
-        }
-    }
-
-    fn settings_ui(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            ui.label(RichText::new(tr(ui, "Settings")).size(20.0).strong());
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.label(
-                    RichText::new(i18n::format(
-                        ui,
-                        "Version {version}",
-                        &[("version", crate::VERSION.into())],
-                    ))
-                    .size(12.0)
-                    .color(palette(ui).muted),
-                );
-            });
-        });
-        ui.add_space(18.0);
-        self.appearance_ui(ui);
-        ui.add_space(12.0);
-        self.updates_ui(ui);
-        ui.add_space(12.0);
-        card(ui, |ui| {
-            ui.label(RichText::new(tr(ui, "Application")).size(17.0).strong());
-            ui.add_space(10.0);
-            let mut enabled = self.startup_status.enabled;
-            if ui
-                .add_enabled(
-                    !self.demo,
-                    egui::Checkbox::new(&mut enabled, tr(ui, "Start with Windows")),
-                )
-                .on_hover_text(tr(ui, "Start quietly in the system tray when you sign in"))
-                .changed()
-            {
-                self.set_startup(enabled);
-            }
-            ui.label(
-                RichText::new(tr(ui, "Starts in the tray when you sign in."))
-                    .size(11.0)
-                    .color(palette(ui).muted),
-            );
-            if self.startup_status.enabled && !self.startup_status.uses_current_copy {
-                ui.label(
-                    RichText::new(tr(ui, "Autostart currently uses another copy of the app."))
-                        .size(12.0)
-                        .color(palette(ui).muted),
-                );
-                if ui.button(tr(ui, "Use this executable")).clicked() {
-                    self.set_startup(true);
-                }
-            }
-            if let Some(error) = &self.startup_error {
-                ui.label(
-                    RichText::new(i18n::message(ui, error))
-                        .size(12.0)
-                        .color(palette(ui).warm),
-                );
-            }
-            ui.add_space(6.0);
-            if ui
-                .checkbox(
-                    &mut self.settings.restore_on_start,
-                    tr(
-                        ui,
-                        "Restore each display's brightness on launch / reconnect",
-                    ),
-                )
-                .changed()
-            {
-                self.dirty();
-            }
-            ui.add_space(12.0);
-            if let Some(path) = &self.config_path {
-                ui.label(
-                    RichText::new(tr(ui, "Settings are saved automatically"))
-                        .size(12.0)
-                        .color(palette(ui).muted),
-                );
-                ui.label(
-                    RichText::new(path.display().to_string())
-                        .size(11.0)
-                        .color(palette(ui).muted),
-                );
-            } else if self.demo {
-                ui.label(
-                    RichText::new(tr(ui, "Demo settings are temporary."))
-                        .size(12.0)
-                        .color(palette(ui).muted),
-                );
-            }
-            if self.save_blocked {
-                ui.label(RichText::new(tr(ui, "Saving is paused to preserve your original settings. Fix or move the settings file and restart.")).color(palette(ui).warm).size(12.0));
-            }
-        });
-        ui.add_space(12.0);
-        card(ui, |ui| {
-            ui.label(
-                RichText::new(tr(ui, "Keyboard shortcuts"))
-                    .size(17.0)
-                    .strong(),
-            );
-            ui.add_space(10.0);
-            ui.checkbox(
-                &mut self.hotkey_draft.enabled,
-                tr(ui, "Enable global shortcuts"),
-            );
-            ui.add_space(10.0);
-            hotkey_editor(
-                ui,
-                tr(ui, "Increase brightness"),
-                "key_up",
-                &mut self.hotkey_draft.up,
-            );
-            hotkey_editor(
-                ui,
-                tr(ui, "Decrease brightness"),
-                "key_down",
-                &mut self.hotkey_draft.down,
-            );
-            hotkey_editor(
-                ui,
-                tr(ui, "Open brightness"),
-                "key_show",
-                &mut self.hotkey_draft.show,
-            );
-            ui.add_space(13.0);
-            ui.horizontal(|ui| {
-                ui.label(tr(ui, "Brightness step"));
-                if ui
-                    .add(
-                        egui::DragValue::new(&mut self.settings.step)
-                            .range(1..=25)
-                            .suffix("%"),
-                    )
-                    .changed()
-                {
-                    self.dirty();
-                }
-            });
-            ui.add_space(13.0);
-            if ui
-                .add_enabled(
-                    !self.shortcuts_pending,
-                    egui::Button::new(tr(ui, "Apply shortcuts")),
-                )
-                .clicked()
-            {
-                match self.hotkey_draft.validate() {
-                    Ok(()) => {
-                        self.settings.hotkeys = self.hotkey_draft.clone();
-                        self.shortcut_error = None;
-                        if let Some(service) = &self.hotkeys {
-                            service.configure(&self.settings.hotkeys);
-                            self.shortcuts_pending = true;
-                        }
-                        self.dirty();
-                    }
-                    Err(error) => self.shortcut_error = Some(error),
-                }
-            }
-            ui.add_space(7.0);
-            let (text, color) = if self.demo {
-                (
-                    tr(ui, "Shortcuts are preview-only in demo mode."),
-                    palette(ui).muted,
-                )
-            } else if let Some(error) = self.shortcut_error.as_deref() {
-                (error, palette(ui).warm)
-            } else if self.shortcuts_pending {
-                (tr(ui, "Registering shortcuts…"), palette(ui).muted)
-            } else if self.hotkeys.is_none() {
-                (
-                    tr(ui, "Shortcut service unavailable. Restart the application."),
-                    palette(ui).warm,
-                )
-            } else if self.settings.hotkeys.enabled {
-                (
-                    tr(
-                        ui,
-                        "Shortcuts are active, including while the window is hidden.",
-                    ),
-                    palette(ui).muted,
-                )
-            } else {
-                (tr(ui, "Global shortcuts are disabled."), palette(ui).muted)
-            };
-            ui.label(
-                RichText::new(i18n::message(ui, text))
-                    .size(12.0)
-                    .color(color),
-            );
-        });
-        ui.add_space(15.0);
-        ui.label(
-            RichText::new(tr(ui, "GPLv3 License"))
-                .color(palette(ui).muted)
-                .size(12.0),
-        );
-    }
-}
-
-impl MultiMonitorBrightness {
     fn tick(&mut self, ctx: &egui::Context) {
         let before = self.background_visual_state();
         self.receive(ctx);
@@ -1512,17 +1289,6 @@ struct BackgroundVisualState {
 }
 
 impl MultiMonitorBrightness {
-    fn updates_ui(&mut self, ui: &mut egui::Ui) {
-        if crate::update_panel::show(
-            ui,
-            &mut self.updates,
-            &mut self.settings.check_updates_automatically,
-            self.settings.reduced_motion,
-        ) {
-            self.dirty();
-        }
-    }
-
     #[cfg(feature = "ui-capture")]
     fn capture(&mut self, ctx: &egui::Context) {
         match crate::capture::update(ctx) {
@@ -1538,7 +1304,11 @@ impl MultiMonitorBrightness {
 
 // Deferred native viewports can render independently while preferences stay hidden.
 // Workers communicate through channels; only UI callbacks access this shared state.
-pub struct Application(std::rc::Rc<std::cell::RefCell<MultiMonitorBrightness>>);
+pub struct Application {
+    state: std::rc::Rc<std::cell::RefCell<MultiMonitorBrightness>>,
+    activation: instance::Listener,
+    _instance: instance::Instance,
+}
 
 thread_local! {
     // Native window/tray handles stay on the event-loop thread. The deferred callback
@@ -1547,20 +1317,37 @@ thread_local! {
 }
 
 impl Application {
-    pub fn new(state: MultiMonitorBrightness) -> Self {
+    pub fn new(
+        state: MultiMonitorBrightness,
+        instance: instance::Instance,
+        activation: instance::Listener,
+    ) -> Self {
         let state = std::rc::Rc::new(std::cell::RefCell::new(state));
         VIEWPORT_STATE.with(|slot| *slot.borrow_mut() = std::rc::Rc::downgrade(&state));
-        Self(state)
+        Self {
+            state,
+            activation,
+            _instance: instance,
+        }
     }
 }
 
 impl crate::host::App for Application {
     fn logic(&mut self, ctx: &egui::Context) {
-        self.0.borrow_mut().tick(ctx);
+        let mut app = self.state.borrow_mut();
+        for open in self.activation.events.try_iter() {
+            if app.quitting.is_none() {
+                match open {
+                    instance::Open::Brightness => app.show_popup(None, ctx),
+                    instance::Open::Settings => app.open_preferences(Tab::Settings, ctx),
+                }
+            }
+        }
+        app.tick(ctx);
     }
 
     fn logic_delay(&self) -> Duration {
-        let app = self.0.borrow();
+        let app = self.state.borrow();
         if app.quitting.is_some() || app.displays.iter().any(|d| d.queued.is_some() || d.writing) {
             Duration::from_millis(60)
         } else {
@@ -1571,7 +1358,7 @@ impl crate::host::App for Application {
     fn ui(&mut self, root: &mut egui::Ui) {
         let ctx = root.ctx().clone();
         let builder = {
-            let mut app = self.0.borrow_mut();
+            let mut app = self.state.borrow_mut();
             app.ui(root);
             (app.popup_open && app.quitting.is_none()).then(|| {
                 let (position, size) =
@@ -1602,7 +1389,7 @@ impl crate::host::App for Application {
     }
 
     fn shutdown(&mut self) {
-        self.0.borrow_mut().shutdown();
+        self.state.borrow_mut().shutdown();
     }
 }
 
@@ -1639,6 +1426,7 @@ impl MultiMonitorBrightness {
         {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.preferences_open = false;
+            self.splash.close(SplashWindow::Settings);
             self.flush(true);
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
         }
@@ -1721,6 +1509,10 @@ impl MultiMonitorBrightness {
                         }
                     });
             });
+        if self.preferences_open && ctx.input(|input| input.viewport().minimized != Some(true)) {
+            self.splash
+                .paint(ctx, SplashWindow::Settings, self.settings.theme);
+        }
         #[cfg(feature = "ui-capture")]
         if matches!(
             std::env::var("MMB_CAPTURE_TAB").as_deref(),
@@ -1857,45 +1649,6 @@ fn time_editor(ui: &mut egui::Ui, minute: &mut u16, id: &str) {
     });
 }
 
-fn hotkey_editor(ui: &mut egui::Ui, label: &str, id: &str, key: &mut Hotkey) {
-    ui.push_id(id, |ui| {
-        ui.horizontal(|ui| {
-            ui.add_sized(
-                [126.0, 25.0],
-                egui::Label::new(RichText::new(label).size(12.0).color(palette(ui).muted)),
-            );
-            ui.checkbox(&mut key.ctrl, "Ctrl");
-            ui.checkbox(&mut key.alt, "Alt");
-            ui.checkbox(&mut key.shift, "Shift");
-            egui::ComboBox::from_id_salt("key")
-                .width(96.0)
-                .selected_text(tr(ui, &key.key))
-                .show_ui(ui, |ui| {
-                    for name in [
-                        "Up",
-                        "Down",
-                        "Left",
-                        "Right",
-                        "Page Up",
-                        "Page Down",
-                        "Home",
-                        "End",
-                    ] {
-                        ui.selectable_value(&mut key.key, name.into(), tr(ui, name));
-                    }
-                    for n in 1..=11 {
-                        let name = format!("F{n}");
-                        ui.selectable_value(&mut key.key, name.clone(), name);
-                    }
-                    for c in ('A'..='Z').chain('0'..='9') {
-                        let name = c.to_string();
-                        ui.selectable_value(&mut key.key, name.clone(), name);
-                    }
-                });
-        });
-    });
-}
-
 fn schedule_graph(ui: &mut egui::Ui, schedule: &model::Schedule) {
     let (rect, _) =
         ui.allocate_exact_size(Vec2::new(ui.available_width(), 76.0), egui::Sense::hover());
@@ -1942,6 +1695,7 @@ fn schedule_graph(ui: &mut egui::Ui, schedule: &model::Schedule) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{i18n::Language, theme::Theme};
 
     fn app() -> MultiMonitorBrightness {
         let settings = Settings::default();
@@ -1962,6 +1716,7 @@ mod tests {
             popup_focus_pending: false,
             popup_anchor: None,
             popup_details: false,
+            splash: Splash::default(),
             selected_profile: None,
             profile_editor: None,
             profile_name: String::new(),
@@ -2034,6 +1789,70 @@ mod tests {
         }
         assert_eq!((app.displays[0].value, app.displays[1].value), (72, 58));
         assert_eq!(app.revision, 0);
+    }
+
+    #[test]
+    fn saved_splash_settings_select_only_the_matching_open_path() {
+        let path =
+            PathBuf::from("target").join(format!("splash-preferences-{}.json", std::process::id()));
+        std::fs::write(&path, br#"{"step":9}"#).unwrap();
+        let mut persisted = config::load(&path).unwrap();
+        assert!(persisted.splash_on_launch);
+        assert!(!persisted.splash_from_tray);
+        for (launch, tray) in [(true, false), (false, true), (true, true), (false, false)] {
+            persisted.splash_on_launch = launch;
+            persisted.splash_from_tray = tray;
+            config::save(&path, &persisted).unwrap();
+
+            let mut reopened = app();
+            reopened.settings = config::load(&path).unwrap();
+            assert_eq!(reopened.settings.step, 9);
+            assert_eq!(
+                (
+                    reopened.settings.splash_on_launch,
+                    reopened.settings.splash_from_tray
+                ),
+                (launch, tray)
+            );
+            for window in [SplashWindow::Brightness, SplashWindow::Settings] {
+                Splash::from_launch(false, window, &reopened.settings)
+                    .expected_window(window, launch);
+                Splash::from_launch(true, window, &reopened.settings)
+                    .expected_window(window, false);
+            }
+
+            let context = egui::Context::default();
+            let mut output = context.run_ui(egui::RawInput::default(), |ui| {
+                let anchor = platform::Anchor {
+                    left: 0,
+                    top: 0,
+                    right: 20,
+                    bottom: 20,
+                };
+                reopened.tray_action(Action::TogglePopup(anchor), ui.ctx());
+                reopened
+                    .splash
+                    .expected_window(SplashWindow::Brightness, tray);
+                reopened.tray_action(Action::TogglePopup(anchor), ui.ctx());
+                reopened
+                    .splash
+                    .expected_window(SplashWindow::Brightness, false);
+                reopened.tray_action(Action::Settings, ui.ctx());
+                reopened
+                    .splash
+                    .expected_window(SplashWindow::Settings, tray);
+                reopened.settings.reduced_motion = true;
+                reopened.preferences_open = false;
+                reopened.tray_action(Action::Schedule, ui.ctx());
+                reopened
+                    .splash
+                    .expected_window(SplashWindow::Settings, false);
+                Splash::from_launch(false, SplashWindow::Settings, &reopened.settings)
+                    .expected_window(SplashWindow::Settings, false);
+            });
+            output.textures_delta.clear();
+        }
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

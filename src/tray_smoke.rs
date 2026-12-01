@@ -2,6 +2,12 @@
 //! Opt-in only. Simulated monitors ensure this never changes physical screen brightness.
 use super::*;
 
+// An opt-in file for two consecutive demo launches to share an isolated fixture.
+pub fn preferences_path() -> Option<PathBuf> {
+    std::env::var_os("MMB_TRAY_SMOKE_REPORT")?;
+    std::env::var_os("MMB_TRAY_SMOKE_SETTINGS").map(PathBuf::from)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Stage {
     Ready,
@@ -30,6 +36,8 @@ pub struct SmokeTest {
     baseline: Vec<(String, u8)>,
     passed: Vec<&'static str>,
     started_hidden: bool,
+    saved_settings: Option<bool>,
+    splash_before_tray_open: usize,
     preferences_position: Option<[i32; 2]>,
 }
 
@@ -59,6 +67,8 @@ impl SmokeTest {
             baseline: Vec::new(),
             passed: Vec::new(),
             started_hidden: std::env::args().any(|arg| arg == "--startup"),
+            saved_settings: preferences_path().map(|path| path.exists()),
+            splash_before_tray_open: 0,
             preferences_position: None,
         })
     }
@@ -73,6 +83,10 @@ impl SmokeTest {
         }
         let (preferences, minimized, rectangle) = (self.observe)();
         let (visible, _) = platform::popup_window_state();
+        if let Some(restarted) = self.saved_settings {
+            self.splash_tick(app, ctx, restarted, preferences, visible);
+            return;
+        }
         let settled = !app.displays.iter().any(|d| d.queued.is_some() || d.writing);
         let matches = |delta| {
             self.baseline.iter().all(|(id, value)| {
@@ -235,6 +249,81 @@ impl SmokeTest {
                 assert!(!visible);
                 self.pass("schedule_restores_manual_levels_while_hidden");
                 dispatch(Action::Quit);
+                self.stage = Stage::Quit;
+            }
+            _ => {}
+        }
+        ctx.request_repaint_after(Duration::from_millis(40));
+    }
+
+    fn splash_tick(
+        &mut self,
+        app: &mut MultiMonitorBrightness,
+        ctx: &egui::Context,
+        restarted: bool,
+        preferences: bool,
+        popup: bool,
+    ) {
+        let expected = usize::from(restarted && Splash::motion_allowed());
+        match self.stage {
+            Stage::Ready
+                if !app.scanning && self.started.elapsed() > Duration::from_millis(600) =>
+            {
+                assert!(!preferences);
+                assert_ne!(popup, self.started_hidden);
+                assert_eq!(
+                    (app.settings.splash_on_launch, app.settings.splash_from_tray),
+                    (!restarted, restarted)
+                );
+                assert_eq!(
+                    app.splash.first_frames(),
+                    usize::from(!self.started_hidden && !restarted && Splash::motion_allowed())
+                );
+                self.pass("launch_uses_its_own_splash_setting");
+                app.hide_popup(ctx);
+                self.stage = Stage::ToggleClosed;
+            }
+            Stage::ToggleClosed if !popup && !preferences => {
+                self.splash_before_tray_open = app.splash.first_frames();
+                // This check needs the installed callback, not the shell's icon geometry.
+                app.tray
+                    .as_ref()
+                    .unwrap()
+                    .dispatch_click_at_for_test(tray_icon::Rect::default());
+                self.stage = Stage::ToggleOpened;
+            }
+            Stage::ToggleOpened if popup && !preferences => {
+                assert_eq!(
+                    app.splash.first_frames() - self.splash_before_tray_open,
+                    expected
+                );
+                self.pass("tray_icon_uses_its_own_splash_setting");
+                self.splash_before_tray_open = app.splash.first_frames();
+                app.tray
+                    .as_ref()
+                    .unwrap()
+                    .dispatch_menu_for_test(Action::Settings);
+                self.stage = Stage::Settings;
+            }
+            Stage::Settings if preferences && !popup => {
+                assert_eq!(
+                    app.splash.first_frames() - self.splash_before_tray_open,
+                    expected
+                );
+                self.pass("tray_menu_uses_its_own_splash_setting");
+                if !restarted {
+                    app.settings.splash_on_launch = false;
+                    app.settings.splash_from_tray = true;
+                    app.dirty();
+                }
+                ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Close);
+                self.stage = Stage::HiddenAgain;
+            }
+            Stage::HiddenAgain if !popup && !preferences => {
+                app.tray
+                    .as_ref()
+                    .unwrap()
+                    .dispatch_menu_for_test(Action::Quit);
                 self.stage = Stage::Quit;
             }
             _ => {}

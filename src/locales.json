@@ -1,4 +1,6 @@
 {
+  "Show splash screen on launch": ["Показывать заставку при запуске", "Afficher l’écran de démarrage au lancement", "Startbildschirm beim Start anzeigen", "Mostrar la pantalla de inicio al iniciar", "Mostra la schermata iniziale all’avvio"],
+  "Show splash screen when opening from tray": ["Показывать заставку при открытии из трея", "Afficher l’écran de démarrage à l’ouverture depuis la zone de notification", "Startbildschirm beim Öffnen über den Infobereich anzeigen", "Mostrar la pantalla de inicio al abrir desde el área de notificación", "Mostra la schermata iniziale all’apertura dall’area di notifica"],
   "Display identity is ambiguous. Refresh displays and try again.": ["Неоднозначный идентификатор экрана. Обновите список и повторите.", "L’identité de l’écran est ambiguë. Actualisez et réessayez.", "Die Bildschirmkennung ist mehrdeutig. Aktualisieren und erneut versuchen.", "La identidad de la pantalla es ambigua. Actualice e inténtelo de nuevo.", "L’identità dello schermo è ambigua. Aggiorna e riprova."],
   "Profiles": ["Профили", "Profils", "Profile", "Perfiles", "Profili"],
   "Brightness profiles": ["Профили яркости", "Profils de luminosité", "Helligkeitsprofile", "Perfiles de brillo", "Profili di luminosità"],
