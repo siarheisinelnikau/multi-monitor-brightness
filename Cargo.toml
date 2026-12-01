@@ -1,6 +1,6 @@
 [package]
 name = "multi-monitor-brightness"
-version = "0.4.0"
+version = "0.4.1"
 edition = "2024"
 rust-version = "1.95"
 description = "Keyboard-first brightness control for external monitors"
@@ -10,7 +10,7 @@ build = "build.rs"
 
 [features]
 # Opt-in developer capture; regular builds do not exit or save screenshots.
-ui-capture = ["dep:png"]
+ui-capture = []
 tray-smoke-test = []
 updater-smoke-test = ["rust-auto-updator/smoke-test"]
 render-smoke-test = []
@@ -26,7 +26,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 rust-auto-updator = { path = "vendor/rust-auto-updator" }
 rust-auto-updator-egui = { path = "vendor/rust-auto-updator-egui" }
-png = { version = "0.18.1", optional = true }
+png = "0.18.1"
 tray-icon = { version = "=0.21.3", default-features = false }
 windows-sys = { version = "0.61.2", features = [
     "Win32_Devices_Display", "Win32_Foundation", "Win32_Graphics_Gdi",

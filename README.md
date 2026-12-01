@@ -14,6 +14,10 @@ Download the versioned **MultiMonitorBrightness** executable from the [latest re
 
 Actual application screenshots captured in preview mode with simulated monitors. Preview mode does not change physical monitor brightness or saved preferences.
 
+**Launch animation** follows a wave of light across three monitors, then lifts to reveal the app. See the [opening frame](docs/screenshots/splash-opening.png) and the [transition into the brightness popup](docs/screenshots/splash-handoff.png).
+
+![Launch animation with a wave of blue and amber light crossing three displays](docs/screenshots/splash-reveal.png)
+
 **Brightness popup:** click the tray icon to adjust linked displays or each monitor separately.
 
 ![Brightness popup with shared and individual monitor sliders](docs/screenshots/brightness.png)
@@ -71,9 +75,9 @@ The shared slider sets linked displays to the same percentage; hotkeys and the t
 Click the tray icon to toggle the brightness popup. Press **Esc** or click outside it to dismiss. Open **Settings** or **Schedule** from the popup or the tray context menu. Preferences open beside the tray on the same monitor, with their native window frame kept inside the work area. Restoring a minimized preferences window returns it to the tray; switching tabs in an already open window preserves its position. Closing preferences keeps the utility running in the tray. Use **Quit** in the preferences footer or tray menu to exit.
 
 ```powershell
-.\MultiMonitorBrightness-v0.4.0.exe --demo
-.\MultiMonitorBrightness-v0.4.0.exe --portable
-.\MultiMonitorBrightness-v0.4.0.exe --settings
+.\MultiMonitorBrightness-v0.4.1.exe --demo
+.\MultiMonitorBrightness-v0.4.1.exe --portable
+.\MultiMonitorBrightness-v0.4.1.exe --settings
 ```
 
 Normally, settings live in `%APPDATA%\MultiMonitorBrightness\settings.json`. `--portable` stores `multi-monitor-brightness.json` beside the executable instead. The executable is self-contained; the JSON file holds your preferences. Demo mode neither reads nor writes these settings and does not register global shortcuts.
@@ -85,6 +89,8 @@ Open **Settings → Appearance** to choose **English**, **Русский**, **Fr
 Both choices are saved automatically, including in portable mode. Existing settings migrate to English and the established dark theme while preserving brightness, schedules, shortcuts, and update preferences. Changing appearance does not change monitor brightness. Monitor model names, paths, Windows diagnostics, and published release notes retain their original text.
 
 **Show splash screen on launch** is on by default for a visible launch. **Show splash screen when opening from tray** is off by default and applies when opening the popup from the icon or a window from the tray menu. Both choices are saved independently. A quiet Windows startup stays in the tray. **Reduce motion** and the Windows animation preference take priority over the splash effect.
+
+Click the splash or press any key to open the controls immediately.
 
 Translations use the explicit English-key catalog in `src/locales.json`. English is the complete fallback. Catalog tests check that every translation is nonempty and preserves message arguments; settings tests cover older files and language/theme persistence.
 

@@ -3,12 +3,42 @@ use super::*;
 
 type Baseline = (u64, u64, u64, u64, usize);
 
+#[derive(Default)]
+pub(super) struct SplashTrace {
+    first_scene: Option<Instant>,
+    first_content: Option<Instant>,
+    frames: u64,
+}
+
+impl SplashTrace {
+    pub fn presented(&mut self, showing: bool) {
+        if showing {
+            self.first_scene.get_or_insert_with(Instant::now);
+            self.frames += 1;
+        } else {
+            self.first_content.get_or_insert_with(Instant::now);
+        }
+    }
+
+    fn visible_ms(&self) -> Option<f64> {
+        Some(milliseconds(
+            self.first_content?
+                .checked_duration_since(self.first_scene?)?,
+        ))
+    }
+}
+
+fn milliseconds(time: Duration) -> f64 {
+    time.as_secs_f64() * 1_000.0
+}
+
 pub(super) struct Probe {
     mode: String,
     started: Instant,
     baseline: Option<HashMap<ViewportId, Baseline>>,
     next_input: Instant,
     dragging: bool,
+    skip_sent: Option<Instant>,
     pub report: Option<serde_json::Value>,
 }
 
@@ -19,7 +49,17 @@ impl Probe {
         };
         let mode = mode.to_string_lossy().into_owned();
         if !std::env::args().any(|a| a == "--demo")
-            || !["hidden", "settings", "popup", "slider"].contains(&mode.as_str())
+            || ![
+                "hidden",
+                "settings",
+                "popup",
+                "slider",
+                "splash",
+                "splash-skip",
+                "splash-disabled",
+                "splash-reduced",
+            ]
+            .contains(&mode.as_str())
         {
             return Err(
                 "Renderer probes require --demo and a supported MMB_RENDER_TEST mode.".into(),
@@ -32,6 +72,7 @@ impl Probe {
             baseline: None,
             next_input: started,
             dragging: false,
+            skip_sent: None,
             report: None,
         }))
     }
@@ -50,6 +91,25 @@ impl Probe {
         let now = Instant::now();
         let elapsed = now.duration_since(self.started);
         if elapsed < Duration::from_secs(3) {
+            if self.mode == "splash-skip"
+                && self.skip_sent.is_none()
+                && let Some((id, view)) = host.views.iter_mut().find(|(_, view)| {
+                    view.stats.splash.first_scene.is_some_and(|first| {
+                        now.saturating_duration_since(first) >= Duration::from_millis(250)
+                    })
+                })
+            {
+                let id = *id;
+                view.input.egui_input_mut().events.push(egui::Event::Key {
+                    key: egui::Key::Escape,
+                    physical_key: Some(egui::Key::Escape),
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                });
+                self.skip_sent = Some(now);
+                host.schedule(id, now);
+            }
             return;
         }
         if self.baseline.is_none() {
@@ -95,7 +155,37 @@ impl Probe {
                 .sum();
             let ui_passes: u64 = views.iter().map(|v| v["ui_passes"].as_u64().unwrap()).sum();
             let visible = views.iter().any(|v| v["visible"] == true);
+            let splash = host
+                .views
+                .values()
+                .find(|view| view.window.is_visible() == Some(true))
+                .map(|view| &view.stats.splash);
+            let visible_ms = splash.and_then(SplashTrace::visible_ms);
+            let first_present_ms = splash
+                .and_then(|trace| trace.first_scene.or(trace.first_content))
+                .map(|first| milliseconds(first.duration_since(self.started)));
+            let splash_frames = splash.map_or(0, |trace| trace.frames);
+            let skip_latency_ms = splash
+                .and_then(|trace| trace.first_content)
+                .zip(self.skip_sent)
+                .and_then(|(content, skip)| content.checked_duration_since(skip))
+                .map(milliseconds);
+            let splash_passed = match self.mode.as_str() {
+                "splash" => {
+                    visible_ms.is_some_and(|ms| (1_000.0..=1_500.0).contains(&ms))
+                        && splash_frames > 20
+                }
+                "splash-skip" => {
+                    visible_ms.is_some_and(|ms| ms < 500.0)
+                        && skip_latency_ms.is_some_and(|ms| ms < 120.0)
+                }
+                "splash-disabled" | "splash-reduced" => {
+                    splash_frames == 0 && first_present_ms.is_some()
+                }
+                _ => true,
+            };
             let passed = hidden_paints == 0
+                && splash_passed
                 && if self.mode == "slider" {
                     visible && rasterized >= 10
                 } else {
@@ -103,6 +193,8 @@ impl Probe {
                 };
             self.report = Some(serde_json::json!({"mode":self.mode,"passed":passed,
                 "warmup_seconds":3,"sample_seconds":5,"views":views,
+                "splash_frames":splash_frames, "splash_visible_ms":visible_ms,
+                "first_present_ms":first_present_ms, "skip_latency_ms":skip_latency_ms,
                 "input":"controlled egui input; simulated monitors; native pointer ignored; no OS input injection"}));
             if !passed {
                 host.error = Some(format!("Renderer probe failed: {:?}", self.report));

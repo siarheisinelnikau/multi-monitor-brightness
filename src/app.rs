@@ -156,6 +156,18 @@ impl MultiMonitorBrightness {
             }
             settings
         };
+        #[cfg(feature = "render-smoke-test")]
+        let settings = {
+            let mut settings = settings;
+            if demo {
+                match std::env::var("MMB_RENDER_TEST").as_deref() {
+                    Ok("splash-disabled") => settings.splash_on_launch = false,
+                    Ok("splash-reduced") => settings.reduced_motion = true,
+                    _ => {}
+                }
+            }
+            settings
+        };
         settings.language.install(&cc.egui_ctx);
         cc.egui_ctx
             .send_viewport_cmd(egui::ViewportCommand::Title(format!(
@@ -1001,12 +1013,16 @@ impl MultiMonitorBrightness {
             self.popup_had_focus = true;
         }
         let over_tray = self.popup_anchor.is_some_and(platform::cursor_in);
-        if ctx.input(|i| i.key_pressed(egui::Key::Escape) || i.viewport().close_requested())
-            || (self.popup_had_focus && focused == Some(false) && !over_tray)
+        let splash = self.splash.frame(&ctx, SplashWindow::Brightness);
+        if ctx.input(|i| {
+            (!splash.blocks_input() && i.key_pressed(egui::Key::Escape))
+                || i.viewport().close_requested()
+        }) || (self.popup_had_focus && focused == Some(false) && !over_tray)
         {
             self.hide_popup(&ctx);
             return;
         }
+        splash.protect_controls(ui);
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::new()
@@ -1078,8 +1094,7 @@ impl MultiMonitorBrightness {
                 });
             });
         if self.popup_open {
-            self.splash
-                .paint(&ctx, SplashWindow::Brightness, self.settings.theme);
+            self.splash.paint(&ctx, splash);
         }
         #[cfg(feature = "ui-capture")]
         if !matches!(
@@ -1430,6 +1445,8 @@ impl MultiMonitorBrightness {
             self.flush(true);
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
         }
+        let splash = self.splash.frame(ctx, SplashWindow::Settings);
+        splash.protect_controls(root);
         egui::Panel::bottom("footer")
             .frame(
                 egui::Frame::new()
@@ -1510,8 +1527,7 @@ impl MultiMonitorBrightness {
                     });
             });
         if self.preferences_open && ctx.input(|input| input.viewport().minimized != Some(true)) {
-            self.splash
-                .paint(ctx, SplashWindow::Settings, self.settings.theme);
+            self.splash.paint(ctx, splash);
         }
         #[cfg(feature = "ui-capture")]
         if matches!(

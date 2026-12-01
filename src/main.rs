@@ -19,6 +19,8 @@ mod motion;
 mod platform;
 mod profiles;
 mod splash;
+#[cfg(feature = "ui-capture")]
+mod splash_record;
 mod startup;
 mod theme;
 mod update_panel;
@@ -29,7 +31,9 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 fn main() {
     if let Err(error) = run() {
         #[cfg(feature = "ui-capture")]
-        if std::env::var_os("MMB_CAPTURE_TO").is_some() {
+        if std::env::var_os("MMB_CAPTURE_TO").is_some()
+            || std::env::var_os("MMB_SPLASH_RECORD_TO").is_some()
+        {
             eprintln!("{error}");
             std::process::exit(1);
         }
@@ -110,6 +114,15 @@ fn run() -> Result<(), String> {
         {
             return Err(format!("Unsupported capture screen: {tab}"));
         }
+    }
+    #[cfg(feature = "ui-capture")]
+    if std::env::var_os("MMB_SPLASH_RECORD_TO").is_some()
+        && (!demo
+            || start_in_tray
+            || std::env::var_os("MMB_CAPTURE_TO").is_some()
+            || std::env::var_os("MMB_RENDER_TEST").is_some())
+    {
+        return Err("Splash recording requires a visible, isolated --demo launch.".into());
     }
     let open = if start_in_tray {
         None

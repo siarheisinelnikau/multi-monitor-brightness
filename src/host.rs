@@ -75,6 +75,9 @@ struct Stats {
     changed_reasons: HashMap<&'static str, u64>,
     #[serde(skip)]
     times_ms: Vec<f64>,
+    #[cfg(feature = "render-smoke-test")]
+    #[serde(skip)]
+    splash: render_probe::SplashTrace,
 }
 
 type Creator = Box<dyn FnOnce(&CreationContext) -> Result<Box<dyn App>, String>>;
@@ -94,6 +97,8 @@ struct Host {
     trace: Option<std::path::PathBuf>,
     #[cfg(feature = "render-smoke-test")]
     probe: Option<render_probe::Probe>,
+    #[cfg(feature = "ui-capture")]
+    recording: Option<crate::splash_record::Recorder>,
 }
 
 impl Host {
@@ -330,6 +335,9 @@ impl Host {
         view.ui_while_hidden = false;
         view.last_ui = Some(Instant::now());
         let callback = view.callback.clone();
+        #[cfg(any(feature = "render-smoke-test", feature = "ui-capture"))]
+        self.ctx
+            .data_mut(|data| data.insert_temp(crate::splash::paint_marker(), false));
         let output = self.ctx.run_ui(raw, |ui| {
             if id == ViewportId::ROOT {
                 self.app.as_mut().unwrap().ui(ui);
@@ -373,6 +381,8 @@ impl Host {
             || view.pixels_per_point != output.pixels_per_point
             || view.texture_epoch != self.texture_epoch
             || !same_scene(&view.primitives, &primitives);
+        #[cfg(any(feature = "render-smoke-test", feature = "ui-capture"))]
+        let presented = changed || view.needs_present;
         if changed {
             if self.trace.is_some() {
                 let reason = if view.size != dimensions {
@@ -434,6 +444,21 @@ impl Host {
         if view.desired_visible {
             if view.window.is_visible() != Some(true) {
                 view.window.set_visible(true);
+            }
+            #[cfg(any(feature = "render-smoke-test", feature = "ui-capture"))]
+            if presented && view.window.is_visible() == Some(true) {
+                let splash = self.ctx.data(|data| {
+                    data.get_temp(crate::splash::paint_marker())
+                        .unwrap_or(false)
+                });
+                #[cfg(feature = "render-smoke-test")]
+                if self.probe.is_some() {
+                    view.stats.splash.presented(splash);
+                }
+                #[cfg(feature = "ui-capture")]
+                if let Some(recording) = &mut self.recording {
+                    recording.presented(id, splash, dimensions, &view.pixels)?;
+                }
             }
             if view.focus_after_paint {
                 #[cfg(feature = "render-smoke-test")]
@@ -725,6 +750,19 @@ impl ApplicationHandler<Wake> for Host {
             }
         }
         let now = Instant::now();
+        #[cfg(feature = "ui-capture")]
+        if self
+            .recording
+            .as_ref()
+            .is_some_and(|recording| now >= recording.deadline())
+        {
+            if let Err(error) = self.recording.take().unwrap().write() {
+                self.fail(event_loop, error);
+            } else {
+                event_loop.exit();
+            }
+            return;
+        }
         if now >= self.next_logic {
             if let Err(error) = self.background_logic(event_loop) {
                 self.fail(event_loop, error);
@@ -758,6 +796,15 @@ impl ApplicationHandler<Wake> for Host {
         let next = next
             .into_iter()
             .chain(self.probe.as_ref().map(|p| p.next()))
+            .min();
+        #[cfg(feature = "ui-capture")]
+        let next = next
+            .into_iter()
+            .chain(
+                self.recording
+                    .as_ref()
+                    .map(|recording| recording.deadline()),
+            )
             .min();
         event_loop.set_control_flow(next.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
     }
@@ -807,6 +854,8 @@ pub fn run(
         trace: std::env::var_os("MMB_RENDER_TRACE").map(Into::into),
         #[cfg(feature = "render-smoke-test")]
         probe: render_probe::Probe::new()?,
+        #[cfg(feature = "ui-capture")]
+        recording: crate::splash_record::Recorder::from_environment(),
     };
     event_loop.run_app(&mut host).map_err(|e| e.to_string())?;
     host.error.map_or(Ok(()), Err)
