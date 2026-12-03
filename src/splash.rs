@@ -239,18 +239,21 @@ mod tests {
                 events: vec![event],
                 ..egui::RawInput::default()
             };
-            let _ = context.run_ui(input.clone(), |ui| {
+            let mut opening = context.run_ui(input.clone(), |ui| {
                 assert_eq!(splash.frame(ui.ctx(), window), Frame::Scene(0.0));
             });
+            opening.textures_delta.clear();
             splash.presented(2, Instant::now());
             let context = Context::default();
-            let _ = context.run_ui(input, |ui| {
+            let mut dismissed = context.run_ui(input, |ui| {
                 let dismiss = splash.frame(ui.ctx(), window);
                 assert_eq!(dismiss, Frame::DismissedByInput);
                 dismiss.protect_controls(ui);
                 assert!(!ui.is_enabled());
                 assert_eq!(splash.frame(ui.ctx(), window), Frame::Inactive);
             });
+            // These passes exercise input without attaching a renderer.
+            dismissed.textures_delta.clear();
         }
     }
 }
