@@ -21,6 +21,7 @@ mod profiles;
 mod splash;
 #[cfg(feature = "ui-capture")]
 mod splash_record;
+mod splash_scene;
 mod startup;
 mod theme;
 mod update_panel;
@@ -116,14 +117,7 @@ fn run() -> Result<(), String> {
         }
     }
     #[cfg(feature = "ui-capture")]
-    if std::env::var_os("MMB_SPLASH_RECORD_TO").is_some()
-        && (!demo
-            || start_in_tray
-            || std::env::var_os("MMB_CAPTURE_TO").is_some()
-            || std::env::var_os("MMB_RENDER_TEST").is_some())
-    {
-        return Err("Splash recording requires a visible, isolated --demo launch.".into());
-    }
+    splash_record::validate(demo, start_in_tray)?;
     let open = if start_in_tray {
         None
     } else if open_settings {

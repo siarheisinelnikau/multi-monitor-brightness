@@ -9,6 +9,7 @@ pub struct Settings {
     pub reduced_motion: bool,
     pub splash_on_launch: bool,
     pub splash_from_tray: bool,
+    pub window_placement: WindowPlacement,
     pub profiles: Vec<crate::profiles::Profile>,
     pub restore_on_start: bool,
     pub close_to_tray: bool,
@@ -28,6 +29,7 @@ impl Default for Settings {
             reduced_motion: false,
             splash_on_launch: true,
             splash_from_tray: false,
+            window_placement: WindowPlacement::default(),
             profiles: Vec::new(),
             restore_on_start: true,
             close_to_tray: true,
@@ -39,6 +41,21 @@ impl Default for Settings {
             last_update_check: 0,
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WindowPlacement {
+    pub preferences: Option<PreferencesPlacement>,
+    pub popup: Option<[i32; 2]>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PreferencesPlacement {
+    /// Outer origin in physical Windows desktop coordinates. Secondary monitors can be negative.
+    pub position: [i32; 2],
+    /// Client dimensions in DPI-independent units.
+    pub size: [u32; 2],
 }
 
 impl Settings {
@@ -252,6 +269,7 @@ mod tests {
         let old: Settings = serde_json::from_str(r#"{"step":9,"restore_on_start":false}"#).unwrap();
         assert_eq!(old.language, crate::i18n::Language::English);
         assert_eq!(old.theme, crate::theme::Theme::Dark);
+        assert_eq!(old.window_placement, WindowPlacement::default());
         assert_eq!(old.step, 9);
         assert!(!old.restore_on_start);
         for language in crate::i18n::Language::ALL {

@@ -292,7 +292,11 @@ impl SmokeTest {
                     .dispatch_click_at_for_test(tray_icon::Rect::default());
                 self.stage = Stage::ToggleOpened;
             }
-            Stage::ToggleOpened if popup && !preferences => {
+            Stage::ToggleOpened
+                if popup
+                    && !preferences
+                    && app.splash.first_frames() >= self.splash_before_tray_open + expected =>
+            {
                 assert_eq!(
                     app.splash.first_frames() - self.splash_before_tray_open,
                     expected
@@ -305,7 +309,11 @@ impl SmokeTest {
                     .dispatch_menu_for_test(Action::Settings);
                 self.stage = Stage::Settings;
             }
-            Stage::Settings if preferences && !popup => {
+            Stage::Settings
+                if preferences
+                    && !popup
+                    && app.splash.first_frames() >= self.splash_before_tray_open + expected =>
+            {
                 assert_eq!(
                     app.splash.first_frames() - self.splash_before_tray_open,
                     expected

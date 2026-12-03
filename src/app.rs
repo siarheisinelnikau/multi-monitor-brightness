@@ -4,7 +4,7 @@ use crate::{
     monitors::{self, Command, MonitorInfo},
     platform::{self, Action, HotkeyEvent},
     profiles::{self, Availability, Outcome},
-    splash::{Splash, Window as SplashWindow},
+    splash::{Origin as SplashOrigin, Splash, Window as SplashWindow},
     startup, updater,
 };
 use egui::{self, Color32, FontId, RichText, Stroke, Vec2};
@@ -126,6 +126,20 @@ impl MultiMonitorBrightness {
         #[cfg(feature = "tray-smoke-test")]
         let config_path = if demo {
             tray_smoke::preferences_path()
+        } else {
+            config_path
+        };
+        #[cfg(feature = "ui-capture")]
+        let config_path = if demo && std::env::var_os("MMB_SPLASH_RECORD_TO").is_some() {
+            std::env::var_os("MMB_SPLASH_RECORD_SETTINGS").map(PathBuf::from)
+        } else {
+            config_path
+        };
+        #[cfg(feature = "render-smoke-test")]
+        let config_path = if demo {
+            std::env::var_os("MMB_PLACEMENT_PROFILE")
+                .map(PathBuf::from)
+                .or(config_path)
         } else {
             config_path
         };
@@ -492,7 +506,7 @@ impl MultiMonitorBrightness {
             ctx.request_repaint();
         }
         for action in actions {
-            self.tray_action(action, ctx);
+            self.open_from(action, SplashOrigin::Tray, ctx);
         }
     }
 
@@ -602,7 +616,13 @@ impl MultiMonitorBrightness {
     }
 
     fn show_popup(&mut self, anchor: Option<platform::Anchor>, ctx: &egui::Context) {
-        self.popup_anchor = anchor.or_else(|| self.tray.as_ref().and_then(|t| t.anchor()));
+        if self.popup_open {
+            ctx.send_viewport_cmd_to(popup_id(), egui::ViewportCommand::Focus);
+            return;
+        }
+        self.popup_anchor = anchor
+            .filter(|anchor| anchor.has_area())
+            .or_else(|| self.tray.as_ref().and_then(|tray| tray.anchor()));
         self.popup_open = true;
         self.popup_had_focus = false;
         self.popup_focus_pending = true;
@@ -655,7 +675,7 @@ impl MultiMonitorBrightness {
         }
     }
 
-    fn tray_action(&mut self, action: Action, ctx: &egui::Context) {
+    fn open_from(&mut self, action: Action, origin: SplashOrigin, ctx: &egui::Context) {
         let window = match action {
             Action::Show | Action::TogglePopup(_) if !self.popup_open => {
                 Some(SplashWindow::Brightness)
@@ -669,11 +689,7 @@ impl MultiMonitorBrightness {
         };
         self.action(action, ctx);
         if let Some(window) = window {
-            self.splash.open(
-                window,
-                self.settings.splash_from_tray,
-                self.settings.reduced_motion,
-            );
+            self.splash.open(window, origin, &self.settings);
         }
     }
 
@@ -927,14 +943,17 @@ impl MultiMonitorBrightness {
                     });
                 });
                 let mut value = self.displays[i].value;
-                if brightness_slider(
+                let slider = brightness_slider(
                     ui,
                     &mut value,
                     ui.available_width(),
                     self.settings.reduced_motion,
-                )
-                .changed()
-                {
+                );
+                if ui.is_rect_visible(slider.rect) {
+                    self.splash
+                        .track(slider.rect.shrink2(egui::vec2(10.0, 0.0)), value);
+                }
+                if slider.changed() {
                     self.pause_schedule();
                     self.queue(i, value, true);
                 }
@@ -1001,19 +1020,25 @@ impl MultiMonitorBrightness {
     fn popup_ui(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         if self.popup_focus_pending {
+            let (position, size) = platform::popup_geometry(
+                self.popup_anchor,
+                self.popup_size(),
+                &ctx,
+                self.settings.window_placement.popup,
+            );
+            ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(position));
+            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-            let size = self.popup_size();
-            ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(
-                platform::popup_geometry(self.popup_anchor, size, &ctx).0,
-            ));
             self.popup_focus_pending = false;
         }
         let focused = ctx.input(|i| i.viewport().focused);
-        if focused == Some(true) {
+        let splash = self.splash.frame(&ctx, SplashWindow::Brightness);
+        // Shell activation can move focus again while the popup is opening.
+        // Arm click-away dismissal once the live controls have had focus.
+        if !splash.blocks_input() && focused == Some(true) {
             self.popup_had_focus = true;
         }
         let over_tray = self.popup_anchor.is_some_and(platform::cursor_in);
-        let splash = self.splash.frame(&ctx, SplashWindow::Brightness);
         if ctx.input(|i| {
             (!splash.blocks_input() && i.key_pressed(egui::Key::Escape))
                 || i.viewport().close_requested()
@@ -1033,19 +1058,48 @@ impl MultiMonitorBrightness {
             )
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new(tr(ui, "Brightness")).size(17.0).strong());
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui
-                            .small_button("×")
-                            .on_hover_text(tr(ui, "Close · Esc"))
-                            .clicked()
-                        {
-                            self.hide_popup(&ctx);
+                    let (grip, _) =
+                        ui.allocate_exact_size(egui::vec2(8.0, 18.0), egui::Sense::hover());
+                    let ink = palette(ui).muted;
+                    for y in [-4.0, 0.0, 4.0] {
+                        for x in [-2.0, 2.0] {
+                            ui.painter()
+                                .circle_filled(grip.center() + egui::vec2(x, y), 0.9, ink);
                         }
-                        if ui.small_button(tr(ui, "Settings")).clicked() {
-                            self.open_preferences(Tab::Settings, &ctx);
-                        }
-                    });
+                    }
+                    let title = ui.label(RichText::new(tr(ui, "Brightness")).size(17.0).strong());
+                    let settings = ui
+                        .with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .small_button("×")
+                                .on_hover_text(tr(ui, "Close · Esc"))
+                                .clicked()
+                            {
+                                self.hide_popup(&ctx);
+                            }
+                            let button = ui.small_button(tr(ui, "Settings"));
+                            if button.clicked() {
+                                self.open_preferences(Tab::Settings, &ctx);
+                            }
+                            button.rect
+                        })
+                        .inner;
+                    let bounds = grip.union(title.rect);
+                    let handle = egui::Rect::from_min_max(
+                        bounds.min,
+                        egui::pos2((settings.left() - 6.0).max(bounds.left()), bounds.bottom()),
+                    );
+                    let drag = ui
+                        .interact(
+                            handle,
+                            ui.scope_id().with("drag-brightness-window"),
+                            egui::Sense::drag(),
+                        )
+                        .on_hover_cursor(egui::CursorIcon::Grab)
+                        .on_hover_text(tr(ui, "Drag to move"));
+                    if drag.drag_started_by(egui::PointerButton::Primary) {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                    }
                 });
                 ui.add_space(12.0);
                 let footer = 32.0;
@@ -1352,13 +1406,70 @@ impl crate::host::App for Application {
         let mut app = self.state.borrow_mut();
         for open in self.activation.events.try_iter() {
             if app.quitting.is_none() {
-                match open {
-                    instance::Open::Brightness => app.show_popup(None, ctx),
-                    instance::Open::Settings => app.open_preferences(Tab::Settings, ctx),
-                }
+                let action = match open {
+                    instance::Open::Brightness => Action::Show,
+                    instance::Open::Settings => Action::Settings,
+                };
+                app.open_from(action, SplashOrigin::Launch, ctx);
             }
         }
         app.tick(ctx);
+    }
+
+    fn splash_presented(&mut self, sequence: u64, presented_at: Instant) {
+        self.state
+            .borrow_mut()
+            .splash
+            .presented(sequence, presented_at);
+    }
+
+    fn remember_placement(
+        &mut self,
+        viewport: egui::ViewportId,
+        placement: model::PreferencesPlacement,
+    ) {
+        let mut app = self.state.borrow_mut();
+        let windows = app.settings.window_placement;
+        if viewport == egui::ViewportId::ROOT
+            && app.preferences_open
+            && !app.preferences_position_pending
+            && !app.splash.is_open(SplashWindow::Settings)
+            && windows.preferences != Some(placement)
+            && placement.size.iter().all(|length| *length > 0)
+        {
+            app.settings.window_placement.preferences = Some(placement);
+            app.dirty();
+        } else if viewport == popup_id()
+            && app.popup_open
+            && !app.splash.is_open(SplashWindow::Brightness)
+            && windows.popup != Some(placement.position)
+        {
+            app.settings.window_placement.popup = Some(placement.position);
+            app.dirty();
+        }
+    }
+
+    #[cfg(feature = "ui-capture")]
+    fn record_tray_open(&mut self, route: crate::splash_record::Route) -> Result<(), String> {
+        use crate::splash_record::Route;
+
+        let app = self.state.borrow();
+        let tray = app.tray.as_ref().ok_or("The native tray was unavailable")?;
+        match route {
+            Route::TrayIcon => {
+                tray.dispatch_recording_click();
+                Ok(())
+            }
+            Route::TrayMenu => {
+                tray.dispatch_menu_for_test(Action::Show);
+                Ok(())
+            }
+            Route::TraySettings => {
+                tray.dispatch_menu_for_test(Action::Settings);
+                Ok(())
+            }
+            Route::Launch | Route::Forwarded => unreachable!("only tray events are injected"),
+        }
     }
 
     fn logic_delay(&self) -> Duration {
@@ -1376,8 +1487,12 @@ impl crate::host::App for Application {
             let mut app = self.state.borrow_mut();
             app.ui(root);
             (app.popup_open && app.quitting.is_none()).then(|| {
-                let (position, size) =
-                    platform::popup_geometry(app.popup_anchor, app.popup_size(), &ctx);
+                let (_, size) = platform::popup_geometry(
+                    app.popup_anchor,
+                    app.popup_size(),
+                    &ctx,
+                    app.settings.window_placement.popup,
+                );
                 egui::ViewportBuilder::default()
                     .with_title(format!(
                         "Multi-Monitor Brightness — {}",
@@ -1390,7 +1505,6 @@ impl crate::host::App for Application {
                     .with_active(std::env::var_os("MMB_CAPTURE_TO").is_none())
                     .with_window_level(egui::WindowLevel::AlwaysOnTop)
                     .with_inner_size(size)
-                    .with_position(position)
             })
         };
         if let Some(builder) = builder {
@@ -1425,7 +1539,11 @@ impl MultiMonitorBrightness {
                     .as_ref()
                     .and_then(|tray| tray.anchor())
                     .or(self.popup_anchor);
-                let (position, size) = platform::preferences_geometry(anchor, ctx);
+                let (position, size) = platform::preferences_geometry(
+                    anchor,
+                    ctx,
+                    self.settings.window_placement.preferences,
+                );
                 for command in [
                     egui::ViewportCommand::OuterPosition(position),
                     egui::ViewportCommand::MinInnerSize(size.min(egui::vec2(500.0, 360.0))),
@@ -1845,21 +1963,31 @@ mod tests {
                     right: 20,
                     bottom: 20,
                 };
-                reopened.tray_action(Action::TogglePopup(anchor), ui.ctx());
+                reopened.open_from(Action::TogglePopup(anchor), SplashOrigin::Tray, ui.ctx());
                 reopened
                     .splash
                     .expected_window(SplashWindow::Brightness, tray);
-                reopened.tray_action(Action::TogglePopup(anchor), ui.ctx());
+                reopened.open_from(Action::TogglePopup(anchor), SplashOrigin::Tray, ui.ctx());
                 reopened
                     .splash
                     .expected_window(SplashWindow::Brightness, false);
-                reopened.tray_action(Action::Settings, ui.ctx());
+                reopened.open_from(Action::Show, SplashOrigin::Launch, ui.ctx());
+                reopened
+                    .splash
+                    .expected_window(SplashWindow::Brightness, launch);
+                reopened.splash.close(SplashWindow::Brightness);
+                reopened.open_from(Action::Show, SplashOrigin::Launch, ui.ctx());
+                reopened
+                    .splash
+                    .expected_window(SplashWindow::Brightness, false);
+                reopened.hide_popup(ui.ctx());
+                reopened.open_from(Action::Settings, SplashOrigin::Tray, ui.ctx());
                 reopened
                     .splash
                     .expected_window(SplashWindow::Settings, tray);
                 reopened.settings.reduced_motion = true;
                 reopened.preferences_open = false;
-                reopened.tray_action(Action::Schedule, ui.ctx());
+                reopened.open_from(Action::Schedule, SplashOrigin::Tray, ui.ctx());
                 reopened
                     .splash
                     .expected_window(SplashWindow::Settings, false);

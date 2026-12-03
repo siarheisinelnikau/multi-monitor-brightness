@@ -39,6 +39,7 @@ pub(super) struct Probe {
     next_input: Instant,
     dragging: bool,
     skip_sent: Option<Instant>,
+    placement_started: bool,
     pub report: Option<serde_json::Value>,
 }
 
@@ -58,6 +59,10 @@ impl Probe {
                 "splash-skip",
                 "splash-disabled",
                 "splash-reduced",
+                "move-settings",
+                "move-popup",
+                "restore-settings",
+                "restore-popup",
             ]
             .contains(&mode.as_str())
         {
@@ -73,11 +78,15 @@ impl Probe {
             next_input: started,
             dragging: false,
             skip_sent: None,
+            placement_started: false,
             report: None,
         }))
     }
 
     pub fn next(&self) -> Instant {
+        if self.placement_mode() {
+            return self.next_input;
+        }
         if self.baseline.is_none() {
             self.started + Duration::from_secs(3)
         } else if self.mode == "slider" {
@@ -88,6 +97,10 @@ impl Probe {
     }
 
     pub fn tick(&mut self, host: &mut Host, event_loop: &ActiveEventLoop) {
+        if self.placement_mode() {
+            self.placement_tick(host, event_loop);
+            return;
+        }
         let now = Instant::now();
         let elapsed = now.duration_since(self.started);
         if elapsed < Duration::from_secs(3) {
@@ -172,7 +185,7 @@ impl Probe {
                 .map(milliseconds);
             let splash_passed = match self.mode.as_str() {
                 "splash" => {
-                    visible_ms.is_some_and(|ms| (1_000.0..=1_500.0).contains(&ms))
+                    visible_ms.is_some_and(|ms| (1_800.0..=2_200.0).contains(&ms))
                         && splash_frames > 20
                 }
                 "splash-skip" => {
@@ -232,5 +245,76 @@ impl Probe {
             }
             self.next_input = now + Duration::from_millis(16);
         }
+    }
+
+    fn placement_mode(&self) -> bool {
+        self.mode.starts_with("move-") || self.mode.starts_with("restore-")
+    }
+
+    fn placement_tick(&mut self, host: &mut Host, event_loop: &ActiveEventLoop) {
+        use winit::dpi::{LogicalSize, PhysicalPosition};
+
+        let now = Instant::now();
+        if now < self.next_input {
+            return;
+        }
+        let settings = self.mode.ends_with("-settings");
+        let view = host.views.iter_mut().find_map(|(id, view)| {
+            let expected = (*id == ViewportId::ROOT) == settings;
+            (expected && view.window.is_visible() == Some(true)).then_some(view)
+        });
+        let Some(view) = view else {
+            if self.started.elapsed() > Duration::from_secs(8) {
+                host.fail(
+                    event_loop,
+                    "The placement test window did not appear".into(),
+                );
+            }
+            self.next_input = now + Duration::from_millis(100);
+            return;
+        };
+        if !self.placement_started {
+            self.placement_started = true;
+            if self.mode.starts_with("move-") {
+                let origin = view
+                    .window
+                    .current_monitor()
+                    .map_or_else(PhysicalPosition::default, |monitor| monitor.position());
+                // Feed native move/resize notifications through the production observer.
+                // The popup is marked as a manual move without synthesizing system mouse input.
+                view.moving_popup = !settings;
+                view.window
+                    .set_outer_position(PhysicalPosition::new(origin.x + 96, origin.y + 120));
+                if settings {
+                    let _ = view
+                        .window
+                        .request_inner_size(LogicalSize::new(548.0, 486.0));
+                }
+            }
+            self.next_input = now + Duration::from_secs(2);
+            return;
+        }
+        let Ok(origin) = view.window.outer_position() else {
+            host.fail(
+                event_loop,
+                "Windows did not report the placement test window origin".into(),
+            );
+            return;
+        };
+        let position = [origin.x, origin.y];
+        let outer_width = view.window.outer_size().width;
+        let size = view
+            .window
+            .inner_size()
+            .to_logical::<f64>(view.window.scale_factor());
+        self.report = Some(serde_json::json!({
+            "mode": self.mode,
+            "position": position,
+            "size": [size.width.round(), size.height.round()],
+            "dpi_scale": view.window.scale_factor(),
+            "passed": crate::platform::window_can_be_remembered(position, outer_width),
+            "input": "native window move/resize events; no simulated OS mouse input",
+        }));
+        event_loop.exit();
     }
 }

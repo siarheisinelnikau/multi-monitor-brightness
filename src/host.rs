@@ -9,7 +9,7 @@ use std::{
 };
 use winit::{
     application::ApplicationHandler,
-    event::WindowEvent,
+    event::{ElementState, MouseButton, WindowEvent},
     event_loop::{ActiveEventLoop, ControlFlow, EventLoop, OwnedDisplayHandle},
     window::{Window, WindowId},
 };
@@ -28,6 +28,14 @@ pub trait App {
     fn logic(&mut self, ctx: &Context);
     fn logic_delay(&self) -> Duration;
     fn ui(&mut self, ui: &mut egui::Ui);
+    fn splash_presented(&mut self, sequence: u64, presented_at: Instant);
+    fn remember_placement(
+        &mut self,
+        viewport: ViewportId,
+        placement: crate::model::PreferencesPlacement,
+    );
+    #[cfg(feature = "ui-capture")]
+    fn record_tray_open(&mut self, route: crate::splash_record::Route) -> Result<(), String>;
     fn shutdown(&mut self);
 }
 
@@ -59,6 +67,8 @@ struct View {
     focus_after_paint: bool,
     close_cancelled: bool,
     needs_present: bool,
+    presented_splash: Option<u64>,
+    moving_popup: bool,
     stats: Stats,
 }
 
@@ -177,6 +187,8 @@ impl Host {
                 focus_after_paint: false,
                 close_cancelled: false,
                 needs_present: true,
+                presented_splash: None,
+                moving_popup: false,
                 stats: Stats::default(),
             },
         );
@@ -210,12 +222,22 @@ impl Host {
                         if visible {
                             view.next = Some(Instant::now());
                         } else {
+                            view.moving_popup = false;
                             view.window.set_visible(false);
                         }
                     }
                 }
                 ViewportCommand::Focus => {
                     view.focus_after_paint = true;
+                    if view.desired_visible {
+                        view.next = Some(Instant::now());
+                    }
+                }
+                ViewportCommand::StartDrag => {
+                    if id != ViewportId::ROOT && view.window.has_focus() {
+                        view.moving_popup = true;
+                    }
+                    ordinary.push(command);
                 }
                 ViewportCommand::RequestPaintWhileHidden => {
                     view.ui_while_hidden = true;
@@ -335,9 +357,8 @@ impl Host {
         view.ui_while_hidden = false;
         view.last_ui = Some(Instant::now());
         let callback = view.callback.clone();
-        #[cfg(any(feature = "render-smoke-test", feature = "ui-capture"))]
         self.ctx
-            .data_mut(|data| data.insert_temp(crate::splash::paint_marker(), false));
+            .data_mut(|data| data.remove::<u64>(crate::splash::paint_marker()));
         let output = self.ctx.run_ui(raw, |ui| {
             if id == ViewportId::ROOT {
                 self.app.as_mut().unwrap().ui(ui);
@@ -381,7 +402,6 @@ impl Host {
             || view.pixels_per_point != output.pixels_per_point
             || view.texture_epoch != self.texture_epoch
             || !same_scene(&view.primitives, &primitives);
-        #[cfg(any(feature = "render-smoke-test", feature = "ui-capture"))]
         let presented = changed || view.needs_present;
         if changed {
             if self.trace.is_some() {
@@ -418,15 +438,12 @@ impl Host {
             if !view.desired_visible {
                 view.stats.hidden_paints += 1;
             }
-            present(view)?;
         } else {
             view.stats.unchanged += 1;
             if view.needs_present {
                 view.stats.retained_presentations += 1;
-                present(view)?;
             }
         }
-        view.needs_present = false;
         if !view.screenshots.is_empty() {
             let pixels = view
                 .pixels
@@ -441,23 +458,44 @@ impl Host {
                 callback.complete(image.clone());
             }
         }
-        if view.desired_visible {
+        if view.desired_visible && view.window.is_minimized() != Some(true) {
             if view.window.is_visible() != Some(true) {
                 view.window.set_visible(true);
+                view.needs_present = true;
             }
-            #[cfg(any(feature = "render-smoke-test", feature = "ui-capture"))]
-            if presented && view.window.is_visible() == Some(true) {
-                let splash = self.ctx.data(|data| {
-                    data.get_temp(crate::splash::paint_marker())
-                        .unwrap_or(false)
-                });
+            let splash = self
+                .ctx
+                .data(|data| data.get_temp::<u64>(crate::splash::paint_marker()));
+            let first_splash = splash.filter(|_| view.presented_splash != splash);
+            if presented || first_splash.is_some() {
+                view.needs_present = true;
+            }
+            if view.needs_present && view.window.is_visible() == Some(true) {
+                present(view)?;
+                view.needs_present = false;
+                if let Some(sequence) = first_splash {
+                    // Finish the first GDI blit after ShowWindow before starting the scene clock.
+                    // SAFETY: GdiFlush takes no pointers and flushes this UI thread's batch.
+                    unsafe { windows_sys::Win32::Graphics::Gdi::GdiFlush() };
+                    self.app
+                        .as_mut()
+                        .unwrap()
+                        .splash_presented(sequence, Instant::now());
+                }
+                view.presented_splash = splash;
                 #[cfg(feature = "render-smoke-test")]
                 if self.probe.is_some() {
-                    view.stats.splash.presented(splash);
+                    view.stats.splash.presented(splash.is_some());
                 }
                 #[cfg(feature = "ui-capture")]
                 if let Some(recording) = &mut self.recording {
-                    recording.presented(id, splash, dimensions, &view.pixels)?;
+                    recording.presented(
+                        id,
+                        splash.is_some(),
+                        dimensions,
+                        view.window.has_focus(),
+                        &view.pixels,
+                    )?;
                 }
             }
             if view.focus_after_paint {
@@ -687,7 +725,10 @@ impl ApplicationHandler<Wake> for Host {
             let cached = !view.pixels.is_empty() && view.size == [size.width, size.height];
             let due = view.next.is_some_and(|next| next <= Instant::now());
             if cached && !due {
-                if view.desired_visible && view.window.is_minimized() != Some(true) {
+                if view.desired_visible
+                    && view.window.is_visible() == Some(true)
+                    && view.window.is_minimized() != Some(true)
+                {
                     view.stats.retained_presentations += 1;
                     if let Err(error) = present(view) {
                         self.fail(event_loop, error);
@@ -706,6 +747,43 @@ impl ApplicationHandler<Wake> for Host {
         }
         if matches!(event, WindowEvent::Moved(_)) {
             view.frame_interval = refresh_interval(&view.window);
+        }
+        let geometry_changed = matches!(event, WindowEvent::Moved(_) | WindowEvent::Resized(_));
+        if geometry_changed
+            && (id == ViewportId::ROOT || view.moving_popup)
+            && view.desired_visible
+            && view.window.is_visible() == Some(true)
+            && view.window.is_minimized() != Some(true)
+            && !view.window.is_maximized()
+            && view.presented_splash.is_none()
+            && let Ok(origin) = view.window.outer_position()
+            && crate::platform::window_can_be_remembered(
+                [origin.x, origin.y],
+                view.window.outer_size().width,
+            )
+            && let Some(app) = &mut self.app
+        {
+            let size = view
+                .window
+                .inner_size()
+                .to_logical::<f64>(view.window.scale_factor());
+            app.remember_placement(
+                id,
+                crate::model::PreferencesPlacement {
+                    position: [origin.x, origin.y],
+                    size: [size.width.round() as u32, size.height.round() as u32],
+                },
+            );
+        }
+        if matches!(
+            event,
+            WindowEvent::MouseInput {
+                state: ElementState::Released,
+                button: MouseButton::Left,
+                ..
+            } | WindowEvent::Focused(false)
+        ) {
+            view.moving_popup = false;
         }
         if matches!(event, WindowEvent::CloseRequested) {
             view.info.events.push(egui::ViewportEvent::Close);
@@ -751,10 +829,20 @@ impl ApplicationHandler<Wake> for Host {
         }
         let now = Instant::now();
         #[cfg(feature = "ui-capture")]
+        if let Some(route) = self
+            .recording
+            .as_mut()
+            .and_then(|recording| recording.tray_event(now))
+            && let Err(error) = self.app.as_mut().unwrap().record_tray_open(route)
+        {
+            self.fail(event_loop, error);
+            return;
+        }
+        #[cfg(feature = "ui-capture")]
         if self
             .recording
             .as_ref()
-            .is_some_and(|recording| now >= recording.deadline())
+            .is_some_and(|recording| now >= recording.finish_at())
         {
             if let Err(error) = self.recording.take().unwrap().write() {
                 self.fail(event_loop, error);
@@ -855,7 +943,7 @@ pub fn run(
         #[cfg(feature = "render-smoke-test")]
         probe: render_probe::Probe::new()?,
         #[cfg(feature = "ui-capture")]
-        recording: crate::splash_record::Recorder::from_environment(),
+        recording: crate::splash_record::Recorder::from_environment()?,
     };
     event_loop.run_app(&mut host).map_err(|e| e.to_string())?;
     host.error.map_or(Ok(()), Err)

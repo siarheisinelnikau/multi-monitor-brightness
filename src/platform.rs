@@ -69,6 +69,12 @@ pub struct Anchor {
     pub bottom: i32,
 }
 
+impl Anchor {
+    pub fn has_area(self) -> bool {
+        self.left < self.right && self.top < self.bottom
+    }
+}
+
 impl From<tray_icon::Rect> for Anchor {
     fn from(rect: tray_icon::Rect) -> Self {
         Self {
@@ -104,8 +110,8 @@ fn monitor_area(anchor: Option<Anchor>) -> MonitorArea {
     }
     if let Some(a) = anchor {
         point = POINT {
-            x: (a.left + a.right) / 2,
-            y: (a.top + a.bottom) / 2,
+            x: a.left.midpoint(a.right),
+            y: a.top.midpoint(a.bottom),
         };
     }
     let monitor = unsafe { MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST) };
@@ -173,8 +179,13 @@ pub fn preferences_size(zoom: f32) -> egui::Vec2 {
 pub fn preferences_geometry(
     anchor: Option<Anchor>,
     ctx: &egui::Context,
+    saved: Option<crate::model::PreferencesPlacement>,
 ) -> (egui::Pos2, egui::Vec2) {
-    let area = monitor_area(anchor);
+    let area = monitor_area(
+        saved
+            .map(|placement| position_anchor(placement.position))
+            .or(anchor),
+    );
     let scale = area.scale * ctx.zoom_factor();
     let chrome = ctx.input(|input| {
         input
@@ -184,9 +195,13 @@ pub fn preferences_geometry(
             .map(|(outer, inner)| (outer.size() - inner.size()).max(egui::Vec2::ZERO))
             .unwrap_or(egui::vec2(16.0, 40.0))
     });
+    let desired = saved.map_or_else(
+        || ctx.viewport_rect().size(),
+        |placement| egui::vec2(placement.size[0] as f32, placement.size[1] as f32),
+    );
     let size = fit_size(
         area.work,
-        ctx.viewport_rect().size(),
+        desired.max(egui::vec2(500.0, 360.0)),
         scale,
         [chrome.x + 16.0 / scale, chrome.y + 16.0 / scale],
     );
@@ -196,12 +211,13 @@ pub fn preferences_geometry(
         right: area.work[2] - 8,
         bottom: area.work[3] + 30,
     });
-    let (x, y) = place_popup(
-        area.work,
-        anchor,
-        ((size.x + chrome.x) * scale).round() as i32,
-        ((size.y + chrome.y) * scale).round() as i32,
-    );
+    let width = ((size.x + chrome.x) * scale).round() as i32;
+    let height = ((size.y + chrome.y) * scale).round() as i32;
+    let (x, y) = if let Some(placement) = saved {
+        clamp_origin(area.work, placement.position, width, height)
+    } else {
+        place_popup(area.work, anchor, width, height)
+    };
     let current_scale = ctx.pixels_per_point();
     (
         egui::pos2(x as f32 / current_scale, y as f32 / current_scale),
@@ -220,8 +236,9 @@ pub fn popup_geometry(
     anchor: Option<Anchor>,
     desired: egui::Vec2,
     ctx: &egui::Context,
+    saved: Option<[i32; 2]>,
 ) -> (egui::Pos2, egui::Vec2) {
-    let area = monitor_area(anchor);
+    let area = monitor_area(saved.map(position_anchor).or(anchor));
     let target_scale = area.scale * ctx.zoom_factor();
     let size = fit_size(
         area.work,
@@ -235,17 +252,41 @@ pub fn popup_geometry(
         right: area.work[2] - 8,
         bottom: area.work[3] + 30,
     });
-    let (x, y) = place_popup(
-        area.work,
-        anchor,
-        (size.x * target_scale).round() as i32,
-        (size.y * target_scale).round() as i32,
-    );
+    let width = (size.x * target_scale).round() as i32;
+    let height = (size.y * target_scale).round() as i32;
+    let (x, y) = if let Some(position) = saved {
+        clamp_origin(area.work, position, width, height)
+    } else {
+        place_popup(area.work, anchor, width, height)
+    };
     // Commands are expressed in the calling viewport's points, including egui zoom.
     let current_scale = ctx.pixels_per_point();
     (
         egui::pos2(x as f32 / current_scale, y as f32 / current_scale),
         size,
+    )
+}
+
+fn position_anchor([x, y]: [i32; 2]) -> Anchor {
+    Anchor {
+        left: x,
+        right: x,
+        top: y,
+        bottom: y,
+    }
+}
+
+pub fn window_can_be_remembered(position: [i32; 2], outer_width: u32) -> bool {
+    let [x, y] = position;
+    let [left, top, right, bottom] = monitor_area(Some(position_anchor(position))).work;
+    let window_right = x.saturating_add_unsigned(outer_width);
+    y >= top - 16 && y <= bottom - 28 && window_right.min(right).saturating_sub(x.max(left)) >= 64
+}
+
+fn clamp_origin(work: [i32; 4], [x, y]: [i32; 2], width: i32, height: i32) -> (i32, i32) {
+    (
+        x.clamp(work[0] + 8, (work[2] - width - 8).max(work[0] + 8)),
+        y.clamp(work[1] + 8, (work[3] - height - 8).max(work[1] + 8)),
     )
 }
 
@@ -426,11 +467,11 @@ pub struct Tray {
     _icon: tray_icon::TrayIcon,
     menu_items: [tray_icon::menu::MenuItem; 7],
     pub events: mpsc::Receiver<Action>,
-    #[cfg(feature = "tray-smoke-test")]
+    #[cfg(any(feature = "tray-smoke-test", feature = "ui-capture"))]
     menu_handler: std::sync::Arc<dyn Fn(tray_icon::menu::MenuEvent) + Send + Sync>,
-    #[cfg(feature = "tray-smoke-test")]
+    #[cfg(any(feature = "tray-smoke-test", feature = "ui-capture"))]
     menu_ids: [tray_icon::menu::MenuId; 7],
-    #[cfg(feature = "tray-smoke-test")]
+    #[cfg(any(feature = "tray-smoke-test", feature = "ui-capture"))]
     click_handler: std::sync::Arc<dyn Fn(tray_icon::TrayIconEvent) + Send + Sync>,
 }
 
@@ -468,7 +509,7 @@ impl Tray {
             down.id().clone(),
             quit.id().clone(),
         ];
-        #[cfg(feature = "tray-smoke-test")]
+        #[cfg(any(feature = "tray-smoke-test", feature = "ui-capture"))]
         let menu_ids = ids.clone();
         let (sender, events) = mpsc::channel();
         let menu_sender = sender.clone();
@@ -527,11 +568,11 @@ impl Tray {
             _icon: tray,
             menu_items: [show, settings, schedule, updates, up, down, quit],
             events,
-            #[cfg(feature = "tray-smoke-test")]
+            #[cfg(any(feature = "tray-smoke-test", feature = "ui-capture"))]
             menu_handler,
-            #[cfg(feature = "tray-smoke-test")]
+            #[cfg(any(feature = "tray-smoke-test", feature = "ui-capture"))]
             menu_ids,
-            #[cfg(feature = "tray-smoke-test")]
+            #[cfg(any(feature = "tray-smoke-test", feature = "ui-capture"))]
             click_handler,
         })
     }
@@ -551,7 +592,10 @@ impl Tray {
     }
 
     pub fn anchor(&self) -> Option<Anchor> {
-        self._icon.rect().map(Into::into)
+        self._icon
+            .rect()
+            .map(Anchor::from)
+            .filter(|anchor| anchor.has_area())
     }
 
     #[cfg(feature = "tray-smoke-test")]
@@ -560,7 +604,7 @@ impl Tray {
         self.dispatch_click_at_for_test(rect);
     }
 
-    #[cfg(feature = "tray-smoke-test")]
+    #[cfg(any(feature = "tray-smoke-test", feature = "ui-capture"))]
     pub fn dispatch_click_at_for_test(&self, rect: tray_icon::Rect) {
         (self.click_handler)(tray_icon::TrayIconEvent::Click {
             id: self._icon.id().clone(),
@@ -572,7 +616,18 @@ impl Tray {
     }
 
     /// Exercise the exact installed menu callback and IDs in a live-window regression test.
-    #[cfg(feature = "tray-smoke-test")]
+    #[cfg(feature = "ui-capture")]
+    pub fn dispatch_recording_click(&self) {
+        let rect = self._icon.rect();
+        if rect.is_none() {
+            eprintln!(
+                "Windows did not report tray icon geometry; using the popup fallback anchor."
+            );
+        }
+        self.dispatch_click_at_for_test(rect.unwrap_or_default());
+    }
+
+    #[cfg(any(feature = "tray-smoke-test", feature = "ui-capture"))]
     pub fn dispatch_menu_for_test(&self, action: Action) {
         let index = match action {
             Action::Show => 0,
@@ -593,6 +648,24 @@ impl Tray {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn saved_coordinates_clamp_after_monitor_removal_and_preserve_negative_origins() {
+        let left_monitor = [-1920, -180, 0, 900];
+        assert_eq!(
+            clamp_origin(left_monitor, [-1500, 120], 620, 480),
+            (-1500, 120)
+        );
+        let remaining_monitor = [0, 46, 1920, 1040];
+        assert_eq!(
+            clamp_origin(remaining_monitor, [-1500, -120], 620, 480),
+            (8, 54)
+        );
+        assert_eq!(
+            clamp_origin(remaining_monitor, [i32::MAX, i32::MAX], 620, 480),
+            (1292, 552)
+        );
+    }
 
     #[test]
     fn preferences_fit_beside_the_right_hand_tray_at_each_scale() {
