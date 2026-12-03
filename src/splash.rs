@@ -6,7 +6,7 @@ use crate::{
 use egui::{Context, Id};
 use std::time::{Duration, Instant};
 
-const DURATION: Duration = Duration::from_millis(2040);
+const DURATION: Duration = Duration::from_millis(2130);
 const FRAME_INTERVAL: Duration = Duration::from_millis(20);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

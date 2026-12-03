@@ -1,17 +1,12 @@
-//! Animates the light emitted by two displays and transitions to the live brightness tracks.
+//! A single studio shot of two displays coming into alignment with the brightness controls.
 use crate::theme::{Palette, Theme};
 use egui::{
     Align2, Color32, Context, FontId, Id, LayerId, Mesh, Order, Painter, Pos2, Rect, Shape, Stroke,
-    TextureHandle, TextureOptions, pos2, vec2,
+    StrokeKind, TextureHandle, TextureOptions, Vec2, epaint::Vertex, pos2, vec2,
 };
 use std::io::Cursor;
 
 const UV: Rect = Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0));
-// The luminous glass, in the coordinates of each cropped product photograph.
-const SCREENS: [Rect; 2] = [
-    Rect::from_min_max(pos2(0.035, 0.019), pos2(0.966, 0.85)),
-    Rect::from_min_max(pos2(0.036, 0.065), pos2(0.964, 0.704)),
-];
 
 #[derive(Clone, Copy, Debug)]
 pub struct Track {
@@ -21,7 +16,8 @@ pub struct Track {
 
 pub struct Artwork {
     room: TextureHandle,
-    displays: [TextureHandle; 2],
+    aperture: TextureHandle,
+    open_aperture: TextureHandle,
 }
 
 impl Artwork {
@@ -29,21 +25,19 @@ impl Artwork {
         Self {
             room: texture(
                 ctx,
-                "light-laboratory",
+                "optics-studio",
                 include_bytes!("../assets/splash-laboratory.png"),
             ),
-            displays: [
-                texture(
-                    ctx,
-                    "light-laboratory-portrait",
-                    include_bytes!("../assets/splash-laboratory-portrait.png"),
-                ),
-                texture(
-                    ctx,
-                    "light-laboratory-wide",
-                    include_bytes!("../assets/splash-laboratory-wide.png"),
-                ),
-            ],
+            aperture: texture(
+                ctx,
+                "optics-aperture",
+                include_bytes!("../assets/splash-aperture.png"),
+            ),
+            open_aperture: texture(
+                ctx,
+                "optics-aperture-open",
+                include_bytes!("../assets/splash-aperture-open.png"),
+            ),
         }
     }
 
@@ -54,13 +48,13 @@ impl Artwork {
             .with_clip_rect(viewport);
         let dark = ctx.theme() == egui::Theme::Dark;
         let palette = if dark { Theme::Dark } else { Theme::Light }.palette();
-        let fade = 1.0 - ease(progress, 0.77, 0.92);
-        let backing = 1.0 - ease(progress, 0.87, 0.99);
-        painter.rect_filled(viewport, 0.0, palette.bg.gamma_multiply(backing));
+
+        let backdrop = 1.0 - ease(progress, 0.88, 0.997);
+        painter.rect_filled(viewport, 0.0, palette.bg.gamma_multiply(backdrop));
         let room_tint = if dark {
-            Color32::from_gray(134).gamma_multiply(fade)
+            Color32::from_gray(134).gamma_multiply(backdrop)
         } else {
-            Color32::from_rgb(230, 238, 255).gamma_multiply(0.35 * fade)
+            Color32::from_rgb(230, 238, 255).gamma_multiply(0.35 * backdrop)
         };
         painter.image(
             self.room.id(),
@@ -69,126 +63,171 @@ impl Artwork {
             room_tint,
         );
 
-        let width = viewport.width().min(900.0);
-        let height = viewport.height();
-        let portrait = ease(progress, 0.05, 0.39);
-        let wide = ease(progress, 0.28, 0.62);
-        let sync = ease(progress, 0.61, 0.77);
-        let transfer = ease(progress, 0.77, 0.96);
-        let center = viewport.center();
-        let poses = [
-            center
-                + vec2(
-                    width * (-0.19 - 0.019 * portrait),
-                    height * (-0.105 - 0.038 * portrait),
-                ),
-            center
-                + vec2(
-                    width * (0.109 + 0.025 * wide),
-                    height * (0.12 + 0.024 * wide - 0.027 * sync),
-                ),
+        let shared_sweep = ease(progress, 0.48, 0.75) * 1.22 - 0.11;
+        let aperture_open = ease(progress, 0.51, 0.72);
+        let exposure = [
+            0.21 + 0.65 * ease(progress, 0.04, 0.40) + 0.12 * ease(progress, 0.56, 0.73),
+            0.17 + 0.60 * ease(progress, 0.24, 0.60) + 0.21 * ease(progress, 0.56, 0.73),
         ];
-        let brightness = [
-            0.12 + 0.66 * portrait + 0.19 * sync,
-            0.10 + 0.68 * wide + 0.19 * sync,
-        ];
-        let widths = [0.34 + 0.030 * portrait, 0.64 + 0.052 * wide];
-        let display_alpha = 1.0 - ease(progress, 0.80, 0.91);
-        for (index, track) in tracks.into_iter().enumerate() {
-            let display = &self.displays[index];
-            let pose = poses[index];
-            let natural_width = (width * widths[index]).min(height * 0.46 * display.aspect_ratio());
-            let end = track.map_or(pose + vec2(0.0, 22.0), |target| target.bounds.center());
-            let position = pose.lerp(end, transfer * 0.85);
-            let width = natural_width * (1.0 - 0.51 * transfer);
-            let rect =
-                Rect::from_center_size(position, vec2(width, width / display.aspect_ratio()));
-            let light = (64.0 + 191.0 * brightness[index]) as u8;
-            draw_display(
+        let frame_alpha = 1.0 - ease(progress, 0.81, 0.907);
+        for (index, (panel, uv)) in display_geometry(viewport, progress).into_iter().enumerate() {
+            paint_panel(
                 &painter,
-                display.id(),
-                rect,
-                SCREENS[index],
-                light,
-                display_alpha,
+                [self.aperture.id(), self.open_aperture.id()],
+                panel,
+                Surface {
+                    uv,
+                    exposure: exposure[index],
+                    scan: shared_sweep,
+                    aperture_open,
+                    alpha: frame_alpha,
+                },
             );
-            if let Some(track) = track {
-                let rail = ease(progress, 0.84, 0.95) * (1.0 - ease(progress, 0.952, 1.0));
-                draw_track(&painter, track, rail, &palette);
-            }
+        }
+        let reveal_tracks = ease(progress, 0.865, 0.918);
+        let track_alpha = reveal_tracks * (1.0 - ease(progress, 0.959, 1.0));
+        for track in tracks.into_iter().flatten() {
+            paint_track(&painter, track, &palette, reveal_tracks, track_alpha);
         }
 
-        let language = crate::i18n::current(ctx);
-        painter.text(
-            viewport.left_top() + vec2(31.0, 17.0),
-            Align2::LEFT_TOP,
-            language.text("Brightness"),
-            FontId::proportional(20.0),
-            palette
-                .text
-                .gamma_multiply(1.0 - ease(progress, 0.74, 0.86)),
-        );
         painter.text(
             pos2(viewport.center().x, viewport.bottom() - 13.0),
             Align2::CENTER_BOTTOM,
-            language.text("Click or press any key to skip"),
+            crate::i18n::current(ctx).text("Click or press any key to skip"),
             FontId::proportional(11.0),
-            palette.text.gamma_multiply(fade),
+            palette.text.gamma_multiply(0.72 * backdrop),
         );
     }
 }
 
-fn draw_display(
-    painter: &Painter,
-    texture: egui::TextureId,
-    bounds: Rect,
-    screen: Rect,
-    light: u8,
+fn display_geometry(viewport: Rect, progress: f32) -> [(Rect, Rect); 2] {
+    let width = (viewport.width() * 0.91)
+        .min(viewport.height() * 1.38)
+        .min(860.0);
+    let center = pos2(
+        viewport.center().x,
+        viewport.top() + viewport.height() * 0.46,
+    );
+    [
+        (
+            vec2(-0.326, 0.0),
+            vec2(0.34, 0.65),
+            vec2(-0.035, -0.105),
+            ease(progress, 0.04, 0.52),
+        ),
+        (
+            vec2(0.186, 0.0),
+            vec2(0.605, 0.367),
+            vec2(0.037, 0.15),
+            ease(progress, 0.14, 0.60),
+        ),
+    ]
+    .map(|(position, size, offset, arrival)| {
+        let motion = offset * (1.0 - arrival);
+        let bounds = Rect::from_center_size(center + (position + motion) * width, size * width);
+        (bounds, aperture_crop(position, size))
+    })
+}
+
+fn aperture_crop(position: Vec2, size: Vec2) -> Rect {
+    // Both UV rectangles come from one photographic field. The different screen heights
+    // crop different parts of that field without scaling the aperture across the seam.
+    let mid = pos2(0.50 + position.x * 0.91, 0.525 + position.y * 1.20);
+    Rect::from_center_size(mid, size * vec2(0.91, 1.20))
+}
+
+struct Surface {
+    uv: Rect,
+    exposure: f32,
+    scan: f32,
+    aperture_open: f32,
     alpha: f32,
-) {
-    let unchanged = Color32::WHITE.gamma_multiply(alpha);
-    let lit_glass = Color32::from_gray(light).gamma_multiply(alpha);
-    // Tessellate only once per pixel. The four surrounding strips keep the case and stand
-    // at their photographed exposure, including when the whole display fades at the handoff.
-    let patches = [
-        (
-            Rect::from_min_max(UV.min, pos2(UV.right(), screen.top())),
-            unchanged,
-        ),
-        (
-            Rect::from_min_max(pos2(UV.left(), screen.bottom()), UV.max),
-            unchanged,
-        ),
-        (
-            Rect::from_min_max(
-                pos2(UV.left(), screen.top()),
-                pos2(screen.left(), screen.bottom()),
-            ),
-            unchanged,
-        ),
-        (
-            Rect::from_min_max(
-                pos2(screen.right(), screen.top()),
-                pos2(UV.right(), screen.bottom()),
-            ),
-            unchanged,
-        ),
-        (screen, lit_glass),
-    ];
-    let to_scene = |point: Pos2| bounds.min + bounds.size() * point.to_vec2();
-    let mut mesh = Mesh::with_texture(texture);
-    for (patch, color) in patches {
-        mesh.add_rect_with_uv(
-            Rect::from_min_max(to_scene(patch.min), to_scene(patch.max)),
-            patch,
-            color,
-        );
-    }
-    painter.add(Shape::mesh(mesh));
 }
 
-fn draw_track(painter: &Painter, track: Track, alpha: f32, palette: &Palette) {
-    if alpha == 0.0 {
+fn paint_panel(painter: &Painter, artwork: [egui::TextureId; 2], panel: Rect, surface: Surface) {
+    if surface.alpha <= 0.0 {
+        return;
+    }
+    let metal = |r, g, b| Color32::from_rgb(r, g, b).gamma_multiply(surface.alpha);
+    let base_center = panel.center_bottom() + vec2(0.0, panel.height() * 0.20);
+    let ledge = Rect::from_center_size(base_center, vec2(panel.width() * 0.48, 3.3));
+    let stem = Rect::from_min_max(
+        panel.center_bottom() - vec2(4.0, 1.0),
+        base_center + vec2(4.0, 0.0),
+    );
+    painter.rect_filled(stem, 1.0, metal(41, 46, 52));
+    painter.rect_filled(ledge, 1.0, metal(61, 65, 72));
+    painter.hline(
+        ledge.left() + 1.0..=ledge.right() - 1.0,
+        ledge.top(),
+        Stroke::new(0.65, metal(119, 124, 132)),
+    );
+    painter.rect_filled(panel.translate(vec2(1.8, 2.4)), 2.0, metal(20, 23, 28));
+    painter.rect(
+        panel,
+        2.2,
+        metal(12, 14, 17),
+        Stroke::new(0.8, metal(76, 81, 92)),
+        StrokeKind::Inside,
+    );
+
+    let glass = panel.shrink(2.0);
+    painter.add(Shape::mesh(glass_mesh(artwork[0], glass, &surface, false)));
+    if surface.aperture_open > 0.0 {
+        painter.add(Shape::mesh(glass_mesh(artwork[1], glass, &surface, true)));
+    }
+}
+
+fn glass_mesh(texture: egui::TextureId, glass: Rect, surface: &Surface, opening: bool) -> Mesh {
+    // Sample one spatial exposure field across both pieces of glass.
+    const ACROSS: u32 = 12;
+    const DOWN: u32 = 8;
+    let mut mesh = Mesh::with_texture(texture);
+    for row in 0..=DOWN {
+        let v = row as f32 / DOWN as f32;
+        for column in 0..=ACROSS {
+            let u = column as f32 / ACROSS as f32;
+            let sample = pos2(
+                egui::lerp(surface.uv.x_range(), u),
+                egui::lerp(surface.uv.y_range(), v),
+            );
+            let distance = (sample.x - surface.scan + (sample.y - 0.5) * 0.12).abs();
+            let streak = (1.0 - distance / 0.13).max(0.0);
+            let light = (surface.exposure * (0.90 + 0.10 * u) + streak * 0.20).min(1.0);
+            let alpha = if opening {
+                // Keep the surrounding machined housing fixed when the blades open. Only
+                // the optical center changes, including across the gap between the screens.
+                let radius = ((sample - pos2(0.413, 0.51)) * vec2(1.52, 1.0)).length();
+                let iris = surface.aperture_open * 0.52 - radius;
+                surface.alpha * ease(iris, 0.0, 0.14)
+            } else {
+                surface.alpha
+            };
+            let tint = Color32::from_gray((255.0 * light) as u8).gamma_multiply(alpha);
+            mesh.vertices.push(Vertex {
+                pos: pos2(
+                    egui::lerp(glass.x_range(), u),
+                    egui::lerp(glass.y_range(), v),
+                ),
+                uv: sample,
+                color: tint,
+            });
+        }
+    }
+    let stride = ACROSS + 1;
+    for row in 0..DOWN {
+        for column in 0..ACROSS {
+            let top = row * stride + column;
+            let bottom = top + stride;
+            mesh.indices
+                .extend([top, top + 1, bottom + 1, top, bottom + 1, bottom]);
+        }
+    }
+    mesh
+}
+
+fn paint_track(painter: &Painter, track: Track, palette: &Palette, sweep: f32, alpha: f32) {
+    if alpha <= 0.0 {
         return;
     }
     let start = track.bounds.left_center();
@@ -199,10 +238,14 @@ fn draw_track(painter: &Painter, track: Track, alpha: f32, palette: &Palette) {
         Stroke::new(4.0, palette.track.gamma_multiply(alpha)),
     );
     painter.line_segment(
-        [start, knob],
+        [start, start.lerp(knob, sweep)],
         Stroke::new(4.0, palette.accent.gamma_multiply(alpha)),
     );
-    painter.circle_filled(knob, 5.0, palette.text.gamma_multiply(alpha));
+    painter.circle_filled(
+        knob,
+        5.0,
+        palette.text.gamma_multiply(alpha * ease(sweep, 0.76, 1.0)),
+    );
 }
 
 fn ease(progress: f32, start: f32, end: f32) -> f32 {
@@ -226,4 +269,31 @@ fn texture(ctx: &Context, name: &str, data: &[u8]) -> TextureHandle {
         _ => unreachable!("RGB or RGBA splash layer"),
     };
     ctx.load_texture(name, image, TextureOptions::LINEAR)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn displays_keep_their_dimensions_as_they_slide_and_handoff() {
+        let viewport = Rect::from_min_size(Pos2::ZERO, vec2(360.0, 510.0));
+        let opening = display_geometry(viewport, 0.0);
+        let aligned = display_geometry(viewport, 0.72);
+        assert!(
+            opening
+                .iter()
+                .zip(aligned)
+                .all(|((first, _), (last, _))| first.center() != last.center())
+        );
+        for frame in 0..=20 {
+            let time = frame as f32 / 20.0;
+            for ((first, uv), (current, current_uv)) in
+                opening.into_iter().zip(display_geometry(viewport, time))
+            {
+                assert!((first.size() - current.size()).length() < 0.01);
+                assert_eq!(uv, current_uv);
+            }
+        }
+    }
 }

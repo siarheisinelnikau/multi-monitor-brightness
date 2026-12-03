@@ -14,9 +14,9 @@ Download the versioned **MultiMonitorBrightness** executable from the [latest re
 
 Actual application screenshots captured in preview mode with simulated monitors. Preview mode does not change physical monitor brightness or saved preferences.
 
-**Launch animation** lights the displays in sequence, synchronizes their brightness, and reveals the live sliders. See the [opening frame](docs/screenshots/splash-opening.png) and the [transition into the brightness popup](docs/screenshots/splash-handoff.png).
+**Launch animation** brings two fixed-size displays into alignment. Their exposures meet as a photographic iris opens across both screens, then the live sliders take over. See the [opening frame](docs/screenshots/splash-opening.png) and the [transition into the brightness popup](docs/screenshots/splash-handoff.png).
 
-![Two synchronized displays in the launch scene](docs/screenshots/splash-reveal.png)
+![Two synchronized displays showing an open optical iris](docs/screenshots/splash-reveal.png)
 
 **Brightness popup:** click the tray icon to adjust linked displays or each monitor separately.
 
@@ -77,9 +77,9 @@ The shared slider sets linked displays to the same percentage; hotkeys and the t
 Click the tray icon to toggle the brightness popup. Press **Esc** or click outside it to dismiss. Open **Settings** or **Schedule** from the popup or the tray context menu. Preferences open beside the tray on the same monitor, with their native window frame kept inside the work area. Restoring a minimized preferences window returns it to the tray; switching tabs in an already open window preserves its position. Closing preferences keeps the utility running in the tray. Use **Quit** in the preferences footer or tray menu to exit.
 
 ```powershell
-.\MultiMonitorBrightness-v0.4.2.exe --demo
-.\MultiMonitorBrightness-v0.4.2.exe --portable
-.\MultiMonitorBrightness-v0.4.2.exe --settings
+.\MultiMonitorBrightness-v0.4.3.exe --demo
+.\MultiMonitorBrightness-v0.4.3.exe --portable
+.\MultiMonitorBrightness-v0.4.3.exe --settings
 ```
 
 Normally, settings live in `%APPDATA%\MultiMonitorBrightness\settings.json`. `--portable` stores `multi-monitor-brightness.json` beside the executable instead. The executable is self-contained; the JSON file holds your preferences. Demo mode neither reads nor writes these settings and does not register global shortcuts.
