@@ -19,6 +19,7 @@ mod motion;
 mod platform;
 mod profiles;
 mod splash;
+mod splash_canvas;
 #[cfg(feature = "ui-capture")]
 mod splash_record;
 mod splash_scene;

@@ -195,6 +195,16 @@ impl EguiSoftwareRender {
         self
     }
 
+    /// Renders straight into the target (`false`) or through the primitive cache. A scene that
+    /// changes every frame is faster without the cache. Returning to the cache redraws it fully
+    /// once, because frames drawn directly never reached its canvas.
+    pub fn set_caching(&mut self, set: bool) {
+        if set && !self.cacheing_enabled {
+            self.canvas = Canvas::default();
+        }
+        self.cacheing_enabled = set;
+    }
+
     /// Renders the given paint jobs to buffer_ref. Alternatively, when using caching
     /// EguiSoftwareRender::render_to_canvas() and subsequently EguiSoftwareRender::blit_canvas_to_buffer() can be run
     /// separately so that the primary rendering in render_to_canvas() can happen without a lock on the frame buffer.

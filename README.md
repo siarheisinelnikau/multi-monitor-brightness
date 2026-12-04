@@ -14,9 +14,9 @@ Download the versioned **MultiMonitorBrightness** executable from the [latest re
 
 Actual application screenshots captured in preview mode with simulated monitors. Preview mode does not change physical monitor brightness or saved preferences.
 
-**Launch animation** brings two fixed-size displays into alignment. Their exposures meet as a photographic iris opens across both screens, then the live sliders take over. See the [opening frame](docs/screenshots/splash-opening.png) and the [transition into the brightness popup](docs/screenshots/splash-handoff.png).
+**Launch animation:** three steel monitors settle in and a sun rises behind the middle one. A brightness slider under the name fills while the screens light up from left to right, the steel flares in the accent color, and an iris opens from the sun onto the live controls. It is drawn by the app itself, in both themes, and takes under two seconds. See the [opening frame](docs/screenshots/splash-opening.png) and the [iris opening onto the brightness popup](docs/screenshots/splash-handoff.png).
 
-![Two synchronized displays showing an open optical iris](docs/screenshots/splash-reveal.png)
+![Three steel monitors lit under a rising sun, with a full brightness slider under the name](docs/screenshots/splash-reveal.png)
 
 **Brightness popup:** click the tray icon to adjust linked displays or each monitor separately.
 
@@ -92,7 +92,7 @@ Both choices are saved automatically, including in portable mode. Existing setti
 
 **Show splash screen on launch** is on by default and applies when launching the executable or a shortcut, including when a running tray instance handles the launch. **Show splash screen when opening from tray** is off by default and applies to the tray icon and menu. Both choices are saved independently. A quiet Windows startup stays in the tray. **Reduce motion** and the Windows animation preference take priority over the splash effect.
 
-Click the splash or press any key to open the controls immediately.
+Click the splash or press any key to skip ahead: the iris opens onto the controls at once.
 
 Drag the brightness popup by its header. The app remembers that position and the separate Preferences window's position and size. Windows that would open outside the desktop are moved into an available work area.
 

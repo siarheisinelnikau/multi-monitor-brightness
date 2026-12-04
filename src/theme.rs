@@ -60,13 +60,20 @@ impl Theme {
     }
 }
 
+/// The bold family of the splash title, bound when [`initialize`] installs the fonts.
+const TITLE_FAMILY: &str = "title";
+
 pub fn initialize(ctx: &egui::Context, selected: Theme) {
     // Use the installed UI font so Cyrillic and Western European text share metrics.
-    if let Some(windows) = std::env::var_os("WINDIR")
-        && let Ok(bytes) =
-            std::fs::read(std::path::PathBuf::from(windows).join("Fonts/segoeui.ttf"))
-    {
-        let mut fonts = egui::FontDefinitions::default();
+    let fonts_folder =
+        std::env::var_os("WINDIR").map(|windows| std::path::PathBuf::from(windows).join("Fonts"));
+    let read = |name: &str| {
+        fonts_folder
+            .as_ref()
+            .and_then(|folder| std::fs::read(folder.join(name)).ok())
+    };
+    let mut fonts = egui::FontDefinitions::default();
+    if let Some(bytes) = read("segoeui.ttf") {
         fonts.font_data.insert(
             "windows-ui".into(),
             egui::FontData::from_owned(bytes).into(),
@@ -76,8 +83,24 @@ pub fn initialize(ctx: &egui::Context, selected: Theme) {
             .entry(egui::FontFamily::Proportional)
             .or_default()
             .insert(0, "windows-ui".into());
-        ctx.set_fonts(fonts);
     }
+    let mut title = fonts
+        .families
+        .get(&egui::FontFamily::Proportional)
+        .cloned()
+        .unwrap_or_default();
+    if let Some(bytes) = read("segoeuib.ttf") {
+        fonts.font_data.insert(
+            "windows-ui-bold".into(),
+            egui::FontData::from_owned(bytes).into(),
+        );
+        title.insert(0, "windows-ui-bold".into());
+    }
+    fonts
+        .families
+        .insert(egui::FontFamily::Name(TITLE_FAMILY.into()), title);
+    ctx.set_fonts(fonts);
+    ctx.data_mut(|data| data.insert_temp(egui::Id::unique(TITLE_FAMILY), true));
     for theme in [Theme::Light, Theme::Dark] {
         let p = theme.palette();
         let egui_theme = if theme == Theme::Dark {
@@ -139,6 +162,22 @@ pub fn palette(ui: &egui::Ui) -> Palette {
         Theme::Light
     }
     .palette()
+}
+
+/// The splash title's font: Segoe UI Bold when installed, the body font otherwise.
+pub fn title_font(ctx: &egui::Context, size: f32) -> FontId {
+    let bound = ctx.data(|data| {
+        data.get_temp::<bool>(egui::Id::unique(TITLE_FAMILY))
+            .unwrap_or(false)
+    });
+    FontId::new(
+        size,
+        if bound {
+            egui::FontFamily::Name(TITLE_FAMILY.into())
+        } else {
+            egui::FontFamily::Proportional
+        },
+    )
 }
 
 pub fn motion(ctx: &egui::Context, reduced: bool) {

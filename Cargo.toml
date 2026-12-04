@@ -10,7 +10,7 @@ build = "build.rs"
 
 [features]
 # Opt-in developer capture; regular builds do not exit or save screenshots.
-ui-capture = []
+ui-capture = ["dep:png"]
 tray-smoke-test = []
 updater-smoke-test = ["rust-auto-updator/smoke-test"]
 render-smoke-test = []
@@ -26,10 +26,10 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 rust-auto-updator = { path = "vendor/rust-auto-updator" }
 rust-auto-updator-egui = { path = "vendor/rust-auto-updator-egui" }
-png = "0.18.1"
+png = { version = "0.18.1", optional = true }
 tray-icon = { version = "=0.21.3", default-features = false }
 windows-sys = { version = "0.61.2", features = [
-    "Win32_Devices_Display", "Win32_Foundation", "Win32_Graphics_Gdi",
+    "Win32_Devices_Display", "Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi",
     "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Console",
     "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_System_Time", "Win32_System_Registry",
     "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging", "Win32_UI_HiDpi",
@@ -47,4 +47,9 @@ panic = "abort"
 
 # The CPU rasterizer must also be usable in local debug previews.
 [profile.dev.package.egui_software_backend]
+opt-level = 3
+
+# Its per-pixel loops run at about half speed when optimized for size, which the launch scene's
+# shaded glass and lights cannot afford on a 60 Hz display.
+[profile.release.package.egui_software_backend]
 opt-level = 3

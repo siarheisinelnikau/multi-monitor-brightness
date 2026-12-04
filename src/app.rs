@@ -155,7 +155,9 @@ impl MultiMonitorBrightness {
         #[cfg(feature = "ui-capture")]
         let settings = {
             let mut settings = settings;
-            if demo && std::env::var_os("MMB_CAPTURE_TO").is_some() {
+            // Previews also take the capture theme and language, so that recordings of the
+            // launch scene can show both themes without saved preferences.
+            if demo {
                 if let Ok(code) = std::env::var("MMB_CAPTURE_LANGUAGE") {
                     settings.language =
                         i18n::Language::from_code(&code).expect("supported capture language");
@@ -949,10 +951,6 @@ impl MultiMonitorBrightness {
                     ui.available_width(),
                     self.settings.reduced_motion,
                 );
-                if ui.is_rect_visible(slider.rect) {
-                    self.splash
-                        .track(slider.rect.shrink2(egui::vec2(10.0, 0.0)), value);
-                }
                 if slider.changed() {
                     self.pause_schedule();
                     self.queue(i, value, true);
@@ -1048,6 +1046,24 @@ impl MultiMonitorBrightness {
             return;
         }
         splash.protect_controls(ui);
+        // While the opaque scene hides the controls, building them would only cost frame time.
+        if !splash.covers_controls() {
+            self.popup_controls(ui, &ctx);
+        }
+        if self.popup_open {
+            self.splash.paint(&ctx, splash);
+        }
+        #[cfg(feature = "ui-capture")]
+        if !matches!(
+            std::env::var("MMB_CAPTURE_TAB").as_deref(),
+            Ok("settings" | "schedule" | "profiles")
+        ) {
+            self.capture(&ctx);
+        }
+    }
+
+    fn popup_controls(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let ctx = ctx.clone();
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::new()
@@ -1147,16 +1163,6 @@ impl MultiMonitorBrightness {
                     }
                 });
             });
-        if self.popup_open {
-            self.splash.paint(&ctx, splash);
-        }
-        #[cfg(feature = "ui-capture")]
-        if !matches!(
-            std::env::var("MMB_CAPTURE_TAB").as_deref(),
-            Ok("settings" | "schedule" | "profiles")
-        ) {
-            self.capture(&ctx);
-        }
     }
 
     fn popup_size(&self) -> Vec2 {
@@ -1565,6 +1571,25 @@ impl MultiMonitorBrightness {
         }
         let splash = self.splash.frame(ctx, SplashWindow::Settings);
         splash.protect_controls(root);
+        // While the opaque scene hides the controls, building them would only cost frame time.
+        if !splash.covers_controls() {
+            self.preferences_controls(root);
+        }
+        if self.preferences_open && ctx.input(|input| input.viewport().minimized != Some(true)) {
+            self.splash.paint(ctx, splash);
+        }
+        #[cfg(feature = "ui-capture")]
+        if matches!(
+            std::env::var("MMB_CAPTURE_TAB").as_deref(),
+            Ok("settings" | "schedule" | "profiles")
+        ) {
+            self.capture(ctx);
+        }
+    }
+
+    fn preferences_controls(&mut self, root: &mut egui::Ui) {
+        let context = root.ctx().clone();
+        let ctx = &context;
         egui::Panel::bottom("footer")
             .frame(
                 egui::Frame::new()
@@ -1644,16 +1669,6 @@ impl MultiMonitorBrightness {
                         }
                     });
             });
-        if self.preferences_open && ctx.input(|input| input.viewport().minimized != Some(true)) {
-            self.splash.paint(ctx, splash);
-        }
-        #[cfg(feature = "ui-capture")]
-        if matches!(
-            std::env::var("MMB_CAPTURE_TAB").as_deref(),
-            Ok("settings" | "schedule" | "profiles")
-        ) {
-            self.capture(ctx);
-        }
     }
 
     fn shutdown(&mut self) {

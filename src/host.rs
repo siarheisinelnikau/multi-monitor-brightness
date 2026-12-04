@@ -68,6 +68,8 @@ struct View {
     close_cancelled: bool,
     needs_present: bool,
     presented_splash: Option<u64>,
+    /// Shown but kept from the compositor until its first frame is on the surface.
+    cloaked: bool,
     moving_popup: bool,
     stats: Stats,
 }
@@ -188,6 +190,7 @@ impl Host {
                 close_cancelled: false,
                 needs_present: true,
                 presented_splash: None,
+                cloaked: false,
                 moving_popup: false,
                 stats: Stats::default(),
             },
@@ -357,8 +360,10 @@ impl Host {
         view.ui_while_hidden = false;
         view.last_ui = Some(Instant::now());
         let callback = view.callback.clone();
-        self.ctx
-            .data_mut(|data| data.remove::<u64>(crate::splash::paint_marker()));
+        self.ctx.data_mut(|data| {
+            data.remove::<u64>(crate::splash::paint_marker());
+            data.remove::<bool>(crate::splash::reveal_marker());
+        });
         let output = self.ctx.run_ui(raw, |ui| {
             if id == ViewportId::ROOT {
                 self.app.as_mut().unwrap().ui(ui);
@@ -419,6 +424,13 @@ impl Host {
             view.pixels
                 .resize(size.width as usize * size.height as usize, 0);
             view.pixels.fill(0xff17_181b);
+            // While the iris reveals the controls every primitive changes each frame, and
+            // caching them only costs time.
+            let revealing = self
+                .ctx
+                .data(|data| data.get_temp::<bool>(crate::splash::reveal_marker()))
+                .unwrap_or(false);
+            self.renderer.set_caching(!revealing);
             self.renderer.render(
                 &mut BufferMutRef::new(
                     bytemuck::cast_slice_mut(&mut view.pixels),
@@ -460,6 +472,9 @@ impl Host {
         }
         if view.desired_visible && view.window.is_minimized() != Some(true) {
             if view.window.is_visible() != Some(true) {
+                // A window shown before its first blit flashes its unpainted surface.
+                set_cloaked(&view.window, true);
+                view.cloaked = true;
                 view.window.set_visible(true);
                 view.needs_present = true;
             }
@@ -473,6 +488,12 @@ impl Host {
             if view.needs_present && view.window.is_visible() == Some(true) {
                 present(view)?;
                 view.needs_present = false;
+                if view.cloaked {
+                    // SAFETY: GdiFlush takes no pointers and flushes this UI thread's batch.
+                    unsafe { windows_sys::Win32::Graphics::Gdi::GdiFlush() };
+                    set_cloaked(&view.window, false);
+                    view.cloaked = false;
+                }
                 if let Some(sequence) = first_splash {
                     // Finish the first GDI blit after ShowWindow before starting the scene clock.
                     // SAFETY: GdiFlush takes no pointers and flushes this UI thread's batch.
@@ -603,6 +624,29 @@ fn refresh_interval(window: &Window) -> Duration {
         .filter(|rate| *rate > 0)
         .unwrap_or(60_000);
     Duration::from_nanos(1_000_000_000_000 / u64::from(refresh))
+}
+
+/// Hides a shown window from the compositor, or shows it again, without changing its state.
+fn set_cloaked(window: &Window, cloaked: bool) {
+    use windows_sys::Win32::Graphics::Dwm::{DWMWA_CLOAK, DwmSetWindowAttribute};
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+    let Ok(handle) = window.window_handle() else {
+        return;
+    };
+    let RawWindowHandle::Win32(handle) = handle.as_raw() else {
+        return;
+    };
+    let value = i32::from(cloaked);
+    // SAFETY: the handle belongs to this live window and DWM reads one BOOL from `value`.
+    unsafe {
+        DwmSetWindowAttribute(
+            handle.hwnd.get() as _,
+            DWMWA_CLOAK as _,
+            (&value as *const i32).cast(),
+            size_of::<i32>() as u32,
+        );
+    }
 }
 
 fn set_window_icons(window: &Window) -> Result<(), String> {

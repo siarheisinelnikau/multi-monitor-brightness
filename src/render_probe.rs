@@ -185,12 +185,13 @@ impl Probe {
                 .map(milliseconds);
             let splash_passed = match self.mode.as_str() {
                 "splash" => {
-                    visible_ms.is_some_and(|ms| (1_800.0..=2_200.0).contains(&ms))
+                    visible_ms.is_some_and(|ms| (1_650.0..=2_100.0).contains(&ms))
                         && splash_frames > 20
                 }
+                // A key runs the ending, which lasts a fixed third of a second.
                 "splash-skip" => {
-                    visible_ms.is_some_and(|ms| ms < 500.0)
-                        && skip_latency_ms.is_some_and(|ms| ms < 120.0)
+                    visible_ms.is_some_and(|ms| ms < 900.0)
+                        && skip_latency_ms.is_some_and(|ms| ms < 480.0)
                 }
                 "splash-disabled" | "splash-reduced" => {
                     splash_frames == 0 && first_present_ms.is_some()
