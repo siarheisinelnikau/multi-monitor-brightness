@@ -9,7 +9,7 @@ use crate::{
 };
 use egui::{self, Color32, FontId, RichText, Stroke, Vec2};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, btree_map::Entry},
     path::PathBuf,
     time::{Duration, Instant},
 };
@@ -28,6 +28,8 @@ use crate::{
     i18n::{self, tr},
     theme::{self, card, palette},
 };
+
+const SCHEDULE_RETRY_INTERVAL: Duration = Duration::from_secs(10);
 
 struct Display {
     info: MonitorInfo,
@@ -89,7 +91,8 @@ pub struct MultiMonitorBrightness {
     shortcuts_pending: bool,
     revision: u64,
     last_schedule: Instant,
-    schedule_was_active: bool,
+    schedule_active: bool,
+    next_schedule_refresh: Option<Instant>,
     paused_cycle: Option<i64>,
     quitting: Option<Instant>,
     #[cfg(feature = "tray-smoke-test")]
@@ -302,7 +305,8 @@ impl MultiMonitorBrightness {
             shortcuts_pending,
             revision: 0,
             last_schedule: Instant::now() - Duration::from_secs(2),
-            schedule_was_active: false,
+            schedule_active: false,
+            next_schedule_refresh: None,
             paused_cycle: None,
             quitting: unavailable_at_startup.then(Instant::now),
             #[cfg(feature = "tray-smoke-test")]
@@ -447,6 +451,15 @@ impl MultiMonitorBrightness {
                     id: display.info.id.clone(),
                     value: display.value,
                     revision: display.revision,
+                    verify: !display.manual.contains(&display.revision)
+                        && self
+                            .settings
+                            .monitors
+                            .get(&display.info.id)
+                            .is_some_and(|memory| {
+                                memory.schedule_restore_pending
+                                    && memory.brightness == display.value
+                            }),
                 };
                 match controller.commands.send(command) {
                     Ok(()) => {
@@ -457,6 +470,7 @@ impl MultiMonitorBrightness {
                         failures.push((display.info.id.clone(), display.revision));
                         display.queued = None;
                         display.writing = false;
+                        display.manual.clear();
                         display.error = Some(
                             "Monitor service stopped. Restart Multi-Monitor Brightness.".into(),
                         );
@@ -534,8 +548,16 @@ impl MultiMonitorBrightness {
                     match result {
                         Ok(()) => {
                             display.confirmed = value;
+                            let memory = self.settings.monitors.entry(id).or_default();
                             if manual {
-                                self.settings.monitors.entry(id).or_default().brightness = value;
+                                memory.brightness = value;
+                            }
+                            if manual
+                                || (display.revision == revision
+                                    && memory.schedule_restore_pending
+                                    && memory.brightness == value)
+                            {
+                                memory.schedule_restore_pending = false;
                                 self.dirty = Some(Instant::now());
                             }
                             if display.revision == revision {
@@ -573,6 +595,16 @@ impl MultiMonitorBrightness {
         for info in infos {
             let index = self.displays.len();
             let brightness = info.brightness.unwrap_or(0);
+            let saved = self.settings.monitors.get(&info.id).cloned();
+            if info.brightness.is_some()
+                && let Entry::Vacant(entry) = self.settings.monitors.entry(info.id.clone())
+            {
+                entry.insert(MonitorMemory {
+                    brightness,
+                    ..MonitorMemory::default()
+                });
+                self.dirty();
+            }
             if let Some(old_index) = old.iter().position(|d| d.info.id == info.id) {
                 let mut display = old.remove(old_index);
                 if display.queued.is_none() && !display.writing {
@@ -583,20 +615,12 @@ impl MultiMonitorBrightness {
                 display.info = info;
                 self.displays.push(display);
             } else {
-                let saved = self.settings.monitors.get(&info.id).cloned();
-                if info.brightness.is_some() {
-                    self.settings
-                        .monitors
-                        .entry(info.id.clone())
-                        .or_insert(MonitorMemory {
-                            brightness,
-                            included: true,
-                        });
-                    if self.settings.restore_on_start
-                        && let Some(memory) = saved
-                    {
-                        restore.push((index, memory.brightness));
-                    }
+                if self.settings.restore_on_start
+                    && info.brightness.is_some()
+                    && let Some(memory) = saved
+                    && !memory.schedule_restore_pending
+                {
+                    restore.push((index, memory.brightness));
                 }
                 self.displays.push(Display {
                     info,
@@ -614,7 +638,13 @@ impl MultiMonitorBrightness {
             self.queue(index, value, false);
         }
         self.last_schedule = Instant::now() - Duration::from_secs(2);
-        self.dirty();
+    }
+
+    fn refresh_displays(&mut self) {
+        self.scanning = self
+            .monitors
+            .as_ref()
+            .is_some_and(|service| service.commands.send(Command::Refresh).is_ok());
     }
 
     fn show_popup(&mut self, anchor: Option<platform::Anchor>, ctx: &egui::Context) {
@@ -733,35 +763,61 @@ impl MultiMonitorBrightness {
 
     fn schedule_at(&mut self, day: i64, minute: u16) {
         let phase = self.settings.schedule.phase(day, minute);
-        if let Some((cycle, progress)) = phase {
-            if self.paused_cycle != Some(cycle) {
-                self.paused_cycle = None;
-                for i in 0..self.displays.len() {
-                    if self.included(i) && self.displays[i].error.is_none() {
-                        let base = self.settings.monitors[&self.displays[i].info.id].brightness;
-                        self.queue(
-                            i,
-                            model::dimmed(base, self.settings.schedule.target, progress),
-                            false,
-                        );
-                    }
-                }
-            }
-        } else {
-            self.paused_cycle = None;
-            if self.schedule_was_active {
-                for i in 0..self.displays.len() {
-                    if self.included(i) && self.displays[i].error.is_none() {
-                        self.queue(
-                            i,
-                            self.settings.monitors[&self.displays[i].info.id].brightness,
-                            false,
-                        );
-                    }
-                }
-            }
+        self.schedule_active = phase.is_some();
+        if phase.is_some_and(|(cycle, _)| self.paused_cycle == Some(cycle)) {
+            return;
         }
-        self.schedule_was_active = phase.is_some();
+        self.paused_cycle = None;
+
+        // The schedule owns a pending restoration even while Windows drops the display.
+        let mut needs_refresh = self.settings.monitors.iter().any(|(id, memory)| {
+            memory.included
+                && memory.schedule_restore_pending
+                && !self.displays.iter().any(|display| display.info.id == *id)
+        });
+        for index in 0..self.displays.len() {
+            let display = &self.displays[index];
+            let Some(memory) = self.settings.monitors.get_mut(&display.info.id) else {
+                continue;
+            };
+            if !memory.included || (phase.is_none() && !memory.schedule_restore_pending) {
+                continue;
+            }
+            if display.info.brightness.is_none() || display.error.is_some() {
+                needs_refresh |= memory.schedule_restore_pending;
+                continue;
+            }
+            if !display.manual.is_empty() {
+                continue;
+            }
+
+            let base = memory.brightness;
+            let target = phase.map_or(base, |(_, progress)| {
+                model::dimmed(base, self.settings.schedule.target, progress)
+            });
+            if target != base && !memory.schedule_restore_pending {
+                memory.schedule_restore_pending = true;
+                self.dirty();
+            } else if target == base
+                && memory.schedule_restore_pending
+                && display.confirmed == base
+                && display.queued.is_none()
+                && !display.writing
+            {
+                memory.schedule_restore_pending = false;
+                self.dirty();
+            }
+            self.queue(index, target, false);
+        }
+
+        let now = Instant::now();
+        if needs_refresh
+            && !self.scanning
+            && self.next_schedule_refresh.is_none_or(|retry| now >= retry)
+        {
+            self.next_schedule_refresh = Some(now + SCHEDULE_RETRY_INTERVAL);
+            self.refresh_displays();
+        }
     }
 
     fn header(&mut self, ui: &mut egui::Ui) {
@@ -930,6 +986,9 @@ impl MultiMonitorBrightness {
                             ))
                             .changed()
                         {
+                            if !memory.included {
+                                memory.schedule_restore_pending = false;
+                            }
                             if let Some(application) = &mut self.profile_application
                                 && let Some((_, outcome)) =
                                     application.outcomes.get_mut(&self.displays[i].info.id)
@@ -1135,10 +1194,8 @@ impl MultiMonitorBrightness {
                                 .frame(false),
                         )
                         .clicked()
-                        && let Some(service) = &self.monitors
                     {
-                        let _ = service.commands.send(Command::Refresh);
-                        self.scanning = true;
+                        self.refresh_displays();
                     }
                     if ui
                         .add(
@@ -1342,7 +1399,7 @@ impl MultiMonitorBrightness {
     fn background_visual_state(&self) -> BackgroundVisualState {
         BackgroundVisualState {
             revision: self.revision,
-            schedule_active: self.schedule_was_active,
+            schedule_active: self.schedule_active,
             paused_cycle: self.paused_cycle,
             notice: self.notice.clone(),
             displays: self
@@ -1886,7 +1943,8 @@ mod tests {
             shortcuts_pending: false,
             revision: 0,
             last_schedule: Instant::now(),
-            schedule_was_active: false,
+            schedule_active: false,
+            next_schedule_refresh: None,
             paused_cycle: None,
             quitting: None,
             #[cfg(feature = "tray-smoke-test")]
@@ -2074,10 +2132,145 @@ mod tests {
         app.schedule_at(10, 22 * 60);
         assert_eq!(app.displays[0].value, 61);
         app.schedule_at(11, 8 * 60);
-        assert_eq!(app.displays[0].value, 72);
+        assert_eq!(app.displays[0].value, 61, "the pending manual write wins");
+        acknowledge(&mut app, 0, Ok(()));
+        assert_eq!(app.settings.monitors["a"].brightness, 61);
+        assert!(!app.settings.monitors["a"].schedule_restore_pending);
+        assert_eq!(app.displays[1].value, 58);
         assert_eq!(app.paused_cycle, None);
         app.schedule_at(11, 21 * 60);
         assert_eq!(app.displays[0].value, 25);
+    }
+
+    #[test]
+    fn morning_retries_after_a_sleeping_display_rejects_the_write() {
+        let mut app = app();
+        app.settings.schedule.enabled = true;
+        app.schedule_at(10, 21 * 60);
+        acknowledge(&mut app, 0, Ok(()));
+        acknowledge(&mut app, 1, Ok(()));
+        let (commands, received) = std::sync::mpsc::channel();
+        let (_, events) = std::sync::mpsc::channel();
+        app.monitors = Some(monitors::Controller { commands, events });
+
+        app.schedule_at(11, 8 * 60);
+        app.flush(true);
+        for id in ["a", "b"] {
+            assert!(matches!(
+                received.try_recv(),
+                Ok(Command::Set { id: actual, verify: true, .. }) if actual == id
+            ));
+        }
+        acknowledge(&mut app, 0, Err("Monitor is asleep".into()));
+        acknowledge(&mut app, 1, Ok(()));
+        assert!(app.settings.monitors["a"].schedule_restore_pending);
+        assert!(!app.settings.monitors["b"].schedule_restore_pending);
+        app.schedule_at(11, 8 * 60);
+        assert!(matches!(received.try_recv(), Ok(Command::Refresh)));
+        app.next_schedule_refresh = Some(Instant::now());
+        app.schedule_at(11, 8 * 60);
+        assert!(received.try_recv().is_err(), "a scan is in progress");
+
+        let dimmed = MonitorInfo {
+            brightness: Some(25),
+            ..app.displays[0].info.clone()
+        };
+        let sleeping = MonitorInfo {
+            brightness: None,
+            ..dimmed.clone()
+        };
+        let awake = app.displays[1].info.clone();
+        let restored = app.displays[1].revision;
+        app.monitor_event(monitors::Event::Scanned(Ok(vec![sleeping, awake.clone()])));
+        app.next_schedule_refresh = Some(Instant::now() + SCHEDULE_RETRY_INTERVAL);
+        app.schedule_at(11, 8 * 60 + 1);
+        assert!(received.try_recv().is_err(), "scans are rate-limited");
+        app.next_schedule_refresh = Some(Instant::now());
+        app.schedule_at(11, 8 * 60 + 1);
+        assert!(matches!(received.try_recv(), Ok(Command::Refresh)));
+        app.monitor_event(monitors::Event::Scanned(Ok(vec![dimmed, awake])));
+        app.schedule_at(11, 8 * 60 + 1);
+        assert_eq!(app.displays[0].value, 72);
+        app.flush(true);
+        assert!(matches!(
+            received.try_recv(),
+            Ok(Command::Set { id, value: 72, verify: true, .. }) if id == "a"
+        ));
+        acknowledge(&mut app, 0, Ok(()));
+        app.next_schedule_refresh = Some(Instant::now());
+        app.schedule_at(11, 8 * 60 + 2);
+        app.flush(true);
+        assert!(received.try_recv().is_err(), "both displays have recovered");
+        assert!(!app.settings.monitors["a"].schedule_restore_pending);
+        assert_eq!(app.displays[1].revision, restored);
+    }
+
+    #[test]
+    fn morning_catches_up_when_a_display_drops_off_the_bus() {
+        let mut app = app();
+        app.settings.schedule.enabled = true;
+        app.settings.restore_on_start = false;
+        app.schedule_at(10, 21 * 60);
+        acknowledge(&mut app, 0, Ok(()));
+        acknowledge(&mut app, 1, Ok(()));
+        let waking = MonitorInfo {
+            brightness: Some(25),
+            ..app.displays[0].info.clone()
+        };
+        app.merge_displays(vec![app.displays[1].info.clone()]);
+        app.schedule_at(11, 10 * 60);
+        app.merge_displays(vec![waking]);
+        app.schedule_at(11, 10 * 60 + 1);
+        assert_eq!(app.displays[0].value, 72);
+        assert!(app.displays[0].queued.is_some());
+    }
+
+    #[test]
+    fn a_restart_preserves_pending_restore_with_startup_restore_off() {
+        let mut original = app();
+        original.settings.schedule.enabled = true;
+        original.settings.restore_on_start = false;
+        original.schedule_at(10, 21 * 60);
+        acknowledge(&mut original, 0, Ok(()));
+        let saved = serde_json::to_vec(&original.settings).unwrap();
+        let dimmed = MonitorInfo {
+            brightness: Some(25),
+            ..original.displays[0].info.clone()
+        };
+
+        let mut restarted = app();
+        restarted.displays.clear();
+        restarted.settings = serde_json::from_slice(&saved).unwrap();
+        restarted.merge_displays(vec![dimmed]);
+        assert_eq!(restarted.displays[0].value, 25);
+        restarted.schedule_at(11, 10 * 60);
+        assert_eq!(restarted.displays[0].value, 72);
+        assert!(restarted.displays[0].queued.is_some());
+        acknowledge(&mut restarted, 0, Ok(()));
+        assert!(!restarted.settings.monitors["a"].schedule_restore_pending);
+    }
+
+    #[test]
+    fn a_late_restore_uses_the_current_phase_and_respects_unlinked_displays() {
+        let mut app = app();
+        app.settings.schedule.enabled = true;
+        app.schedule_at(10, 21 * 60);
+        acknowledge(&mut app, 0, Ok(()));
+        acknowledge(&mut app, 1, Ok(()));
+        let dimmed = MonitorInfo {
+            brightness: Some(25),
+            ..app.displays[0].info.clone()
+        };
+        app.merge_displays(vec![]);
+        app.schedule_at(11, 8 * 60);
+        app.merge_displays(vec![dimmed]);
+        app.schedule_at(11, 22 * 60);
+        assert_eq!(app.displays[0].value, 25, "the next evening has started");
+        assert!(app.displays[0].queued.is_none());
+
+        app.settings.monitors.get_mut("a").unwrap().included = false;
+        app.schedule_at(12, 8 * 60);
+        assert!(app.displays[0].queued.is_none());
     }
 
     #[test]

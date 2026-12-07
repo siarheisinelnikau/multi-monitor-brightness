@@ -161,7 +161,9 @@ pub fn message<'a>(ui: &egui::Ui, value: &'a str) -> Cow<'a, str> {
             )],
         ));
     }
-    if value.contains(" did not accept the brightness change (") {
+    if value.contains(" did not accept the brightness change (")
+        || value.contains(" did not confirm the brightness change.")
+    {
         return Cow::Owned(format!(
             "{} {value}",
             tr(

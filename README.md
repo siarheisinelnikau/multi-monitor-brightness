@@ -77,9 +77,9 @@ The shared slider sets linked displays to the same percentage; hotkeys and the t
 Click the tray icon to toggle the brightness popup. Press **Esc** or click outside it to dismiss. Open **Settings** or **Schedule** from the popup or the tray context menu. Preferences open beside the tray on the same monitor, with their native window frame kept inside the work area. Restoring a minimized preferences window returns it to the tray; switching tabs in an already open window preserves its position. Closing preferences keeps the utility running in the tray. Use **Quit** in the preferences footer or tray menu to exit.
 
 ```powershell
-.\MultiMonitorBrightness-v0.4.3.exe --demo
-.\MultiMonitorBrightness-v0.4.3.exe --portable
-.\MultiMonitorBrightness-v0.4.3.exe --settings
+.\MultiMonitorBrightness-v0.4.4.exe --demo
+.\MultiMonitorBrightness-v0.4.4.exe --portable
+.\MultiMonitorBrightness-v0.4.4.exe --settings
 ```
 
 Normally, settings live in `%APPDATA%\MultiMonitorBrightness\settings.json`. `--portable` stores `multi-monitor-brightness.json` beside the executable instead. The executable is self-contained; the JSON file holds your preferences. Demo mode neither reads nor writes these settings and does not register global shortcuts.
@@ -116,7 +116,7 @@ The executable's folder must be writable. If an update cannot be downloaded or v
 
 ## Evening dimming
 
-Enable the schedule in **Schedule**. By default, brightness fades from each screen's remembered manual level toward 25%, starting at 20:00 over 60 minutes. At 08:00, the remembered levels return. Screens already below the target never get brighter during dimming.
+Enable the schedule in **Schedule**. By default, brightness fades from each screen's remembered manual level toward 25%, starting at 20:00 over 60 minutes. At 08:00, the remembered levels return. If a scheduled display is asleep or disconnected, the app retries when it can communicate with that display again. Screens already below the target never get brighter during dimming.
 
 Changing brightness manually pauses the schedule for the current evening. Use **Resume** to re-enable it immediately. Schedule output does not overwrite the remembered manual brightness. Times use the computer's local clock, including changes to time zone or daylight saving time. The app must be running for schedules and hotkeys to work; Enable **Settings → Start with Windows** to keep it available after signing in.
 

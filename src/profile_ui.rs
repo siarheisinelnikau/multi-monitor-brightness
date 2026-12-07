@@ -163,6 +163,7 @@ impl MultiMonitorBrightness {
                         let memory = self.settings.monitors.entry(id.clone()).or_default();
                         memory.brightness = level.brightness;
                         memory.included = level.included;
+                        memory.schedule_restore_pending = false;
                         Outcome::Applied
                     }
                 }

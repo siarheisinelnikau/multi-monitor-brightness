@@ -77,6 +77,8 @@ impl Settings {
 pub struct MonitorMemory {
     pub brightness: u8,
     pub included: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub schedule_restore_pending: bool,
 }
 
 impl Default for MonitorMemory {
@@ -84,6 +86,7 @@ impl Default for MonitorMemory {
         Self {
             brightness: 50,
             included: true,
+            schedule_restore_pending: false,
         }
     }
 }

@@ -25,6 +25,7 @@ pub enum Command {
         id: String,
         value: u8,
         revision: u64,
+        verify: bool,
     },
     Refresh,
     Shutdown,
@@ -103,20 +104,21 @@ impl Controller {
                                 id,
                                 value,
                                 revision,
+                                verify,
                             } => {
-                                pending.insert(id, (value, revision));
+                                pending.insert(id, (value, revision, verify));
                             }
                         }
                     }
                     // Keep only the newest queued value per monitor. DDC calls can take 50+ ms.
-                    for (id, (value, revision)) in pending {
+                    for (id, (value, revision, verify)) in pending {
                         let unique = devices.iter().filter(|d| d.info.id == id).count() == 1;
                         let result = match devices.iter_mut().find(|d| d.info.id == id) {
                             Some(_) if !unique => Err(
                                 "Display identity is ambiguous. Refresh displays and try again."
                                     .into(),
                             ),
-                            Some(device) => device.set(value),
+                            Some(device) => device.set(value, verify),
                             None => {
                                 Err("Display disconnected. Refresh displays and try again.".into())
                             }
@@ -159,6 +161,27 @@ enum BrightnessApi {
     Unsupported,
 }
 
+impl BrightnessApi {
+    fn read(&self, handle: HANDLE) -> Option<(u32, u32, u32)> {
+        let (mut min, mut current, mut max) = (0, 0, 0);
+        // SAFETY: The caller owns the live physical handle; outputs refer to local u32s.
+        let success = unsafe {
+            match self {
+                Self::HighLevel => GetMonitorBrightness(handle, &mut min, &mut current, &mut max),
+                Self::Vcp => GetVCPFeatureAndVCPFeatureReply(
+                    handle,
+                    0x10,
+                    ptr::null_mut(),
+                    &mut current,
+                    &mut max,
+                ),
+                Self::Demo | Self::Unsupported => return None,
+            }
+        };
+        (success != 0 && max > min).then_some((min, current, max))
+    }
+}
+
 struct Device {
     info: MonitorInfo,
     handle: HANDLE,
@@ -168,7 +191,7 @@ struct Device {
 }
 
 impl Device {
-    fn set(&mut self, value: u8) -> Result<(), String> {
+    fn set(&mut self, value: u8, verify: bool) -> Result<(), String> {
         let raw = raw_value(value, self.min, self.max);
         // SAFETY: Each handle is created and exclusively used by this worker until Drop.
         let success = unsafe {
@@ -186,6 +209,19 @@ impl Device {
                 "{} did not accept the brightness change ({}). Check DDC/CI, then refresh displays.",
                 self.info.name,
                 std::io::Error::last_os_error()
+            ));
+        }
+        // Compare raw levels because some displays expose fewer than 101 brightness steps.
+        if verify
+            && !matches!(self.api, BrightnessApi::Demo)
+            && self
+                .api
+                .read(self.handle)
+                .is_none_or(|(_, current, _)| current != raw)
+        {
+            return Err(format!(
+                "{} did not confirm the brightness change. Check DDC/CI, then refresh displays.",
+                self.info.name
             ));
         }
         self.info.brightness = Some(value);
@@ -321,29 +357,11 @@ fn discover() -> Result<Vec<Device>, String> {
                 min: 0,
                 max: 100,
             };
-            let (mut min, mut current, mut max) = (0, 0, 0);
-            // SAFETY: device owns the live handle; all output pointers refer to local u32s.
-            if unsafe { GetMonitorBrightness(device.handle, &mut min, &mut current, &mut max) } != 0
-                && max > min
+            if let Some((api, (min, current, max))) = [BrightnessApi::HighLevel, BrightnessApi::Vcp]
+                .into_iter()
+                .find_map(|api| api.read(device.handle).map(|levels| (api, levels)))
             {
-                device.api = BrightnessApi::HighLevel;
-            } else {
-                min = 0;
-                if unsafe {
-                    GetVCPFeatureAndVCPFeatureReply(
-                        device.handle,
-                        0x10,
-                        ptr::null_mut(),
-                        &mut current,
-                        &mut max,
-                    )
-                } != 0
-                    && max > 0
-                {
-                    device.api = BrightnessApi::Vcp;
-                }
-            }
-            if !matches!(device.api, BrightnessApi::Unsupported) {
+                device.api = api;
                 device.min = min;
                 device.max = max;
                 device.info.brightness = percent(current, min, max);
@@ -449,6 +467,7 @@ mod tests {
                     id: "demo-studio".into(),
                     value: revision as u8,
                     revision,
+                    verify: revision == 30,
                 })
                 .unwrap();
         }
